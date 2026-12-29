@@ -6,6 +6,7 @@ from typing import ClassVar
 
 import frappe
 from frappe import _
+from frappe.desk.doctype.tag.tag import DocTags
 from frappe.desk.form.assign_to import _add as assign
 from frappe.model.document import Document
 from frappe.utils import get_email_address, validate_email_address
@@ -156,10 +157,7 @@ class CRMLead(Document):
 
 	def validate_status(self):
 		if self.is_new() and not self.status:
-			if frappe.db.exists("CRM Lead Status", "New"):
-				self.status = "New"
-			else:
-				self.status = frappe.get_all("CRM Lead Status", {"type": "Open"}, pluck="name")[0]
+			self.status = get_default_lead_status()
 
 	def set_full_name(self):
 		if self.first_name:
@@ -460,6 +458,9 @@ class CRMLead(Document):
 
 		new_deal.insert(ignore_permissions=True)
 
+		if tags := DocTags(self.doctype).get_tags(self.name):
+			DocTags(new_deal.doctype).update(new_deal.name, tags.split(","))
+
 		for user in self.get_assigned_users():
 			if user and user != new_deal.deal_owner:
 				new_deal.assign_agent(user)
@@ -559,3 +560,11 @@ def is_custom_field(field):
 		or (field.fieldname or "").startswith("custom_")
 		or field.name == f"{field.parent}-{field.fieldname}"
 	)
+
+
+def get_default_lead_status() -> str:
+	"""The status a new lead starts in: the first Open status by position, else "New"."""
+	first_open = frappe.get_all(
+		"CRM Lead Status", {"type": "Open"}, pluck="name", order_by="position asc, creation asc", limit=1
+	)
+	return first_open[0] if first_open else "New"

@@ -1,9 +1,13 @@
+from unittest.mock import patch
+
 import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, now_datetime
 
 from crm.api import inbox as inbox_api
-from crm.api.inbox import get_counts, get_item, get_items, mark_done, mark_read, mark_unread, snooze
+from crm.api.inbox import get_counts, get_item, get_items, mark_done, mark_read, mark_unread, snooze, unsnooze
+from crm.api.inbox.actions import ItemAction
+from crm.api.inbox.writers import set_items
 from crm.tests.test_home import AGENT, MANAGER, make_user
 from crm.tests.test_inbox import ITEM, items
 from crm.tests.test_interactions import at, make_communication, make_deal, make_lead
@@ -29,6 +33,7 @@ ITEM_KEYS = {
 	"sender",
 	"sender_name",
 	"title",
+	"email_count",
 }
 
 
@@ -39,16 +44,28 @@ class TestInboxApiRules(AgentApiRules, IntegrationTestCase):
 			"get_items",
 			"get_item",
 			"get_counts",
+			"get_view_counts",
 			"mark_done",
 			"snooze",
+			"unsnooze",
 			"mark_read",
 			"mark_unread",
 			"get_sender_messages",
+			"get_possible_matches",
 			"link",
 			"discard",
 		}
 	)
-	reads = frozenset({"get_items", "get_item", "get_counts", "get_sender_messages"})
+	reads = frozenset(
+		{
+			"get_items",
+			"get_item",
+			"get_counts",
+			"get_view_counts",
+			"get_sender_messages",
+			"get_possible_matches",
+		}
+	)
 
 
 class InboxApiTestCase(IntegrationTestCase):
@@ -181,6 +198,69 @@ class TestItemActions(InboxApiTestCase):
 		mark_done([name])
 		self.assertEqual(frappe.db.get_value(ITEM, name, "status"), "Done")
 		self.assertEqual(get_counts(), {"inbox": 0, "snoozed": 0, "unmatched": 0})
+
+	def test_unsnooze_moves_snoozed_items_back_and_keeps_their_read_state(self):
+		timed, by_reply = (self.item(self.inbound(AGENT, minutes=m), AGENT) for m in (0, 1))
+		frappe.set_user(AGENT)
+		mark_read([timed])
+		snooze([timed], until=str(add_days(now_datetime(), 1)))
+		snooze([by_reply], until_reply=True)
+		self.assertEqual(get_counts(), {"inbox": 0, "snoozed": 2, "unmatched": 0})
+
+		unsnooze([timed, by_reply])
+		fields = ["status", "snoozed_until", "until_reply", "is_read"]
+		self.assertEqual(frappe.db.get_value(ITEM, timed, fields), ("Open", None, 0, 1))
+		self.assertEqual(frappe.db.get_value(ITEM, by_reply, fields), ("Open", None, 0, 0))
+		self.assertEqual(get_counts(), {"inbox": 2, "snoozed": 0, "unmatched": 0})
+
+		unsnooze([timed])
+		self.assertEqual(frappe.db.get_value(ITEM, timed, "status"), "Open")
+
+	def test_unsnooze_leaves_an_item_done_in_the_meantime(self):
+		name = self.item(self.inbound(AGENT), AGENT)
+		frappe.set_user(AGENT)
+		snooze([name], until_reply=True)
+		action = ItemAction([name])
+		frappe.db.set_value(ITEM, name, "status", "Done")
+		set_items(action.items, {"status": "Open"}, status="Snoozed")
+		self.assertEqual(frappe.db.get_value(ITEM, name, "status"), "Done")
+
+	def test_unsnooze_refuses_done_and_teammates_items(self):
+		name = self.item(self.inbound(AGENT), AGENT)
+		frappe.set_user(AGENT)
+		snooze([name], until_reply=True)
+		frappe.set_user(MANAGER)
+		with self.assertRaises(frappe.PermissionError):
+			unsnooze([name])
+		frappe.set_user(AGENT)
+		mark_done([name])
+		with self.assertRaises(frappe.ValidationError):
+			unsnooze([name])
+		self.assertEqual(frappe.db.get_value(ITEM, name, "status"), "Done")
+
+	def test_snooze_refuses_done_items_and_moves_snoozed_ones(self):
+		name = self.item(self.inbound(AGENT), AGENT)
+		frappe.set_user(AGENT)
+		later, latest = (add_days(now_datetime(), days).replace(microsecond=0) for days in (1, 2))
+		snooze([name], until=str(later))
+		snooze([name], until=str(latest))
+		self.assertEqual(frappe.db.get_value(ITEM, name, ["status", "snoozed_until"]), ("Snoozed", latest))
+
+		mark_done([name])
+		with self.assertRaises(frappe.ValidationError):
+			snooze([name], until_reply=True)
+		self.assertEqual(frappe.db.get_value(ITEM, name, "status"), "Done")
+
+	def test_snooze_leaves_an_item_done_in_the_meantime(self):
+		name = self.item(self.inbound(AGENT), AGENT)
+		frappe.set_user(AGENT)
+
+		def done_in_parallel(items, message):
+			frappe.db.set_value(ITEM, name, "status", "Done")
+
+		with patch("crm.api.inbox.actions.refuse_done", side_effect=done_in_parallel):
+			snooze([name], until_reply=True)
+		self.assertEqual(frappe.db.get_value(ITEM, name, ["status", "until_reply"]), ("Done", 0))
 
 	def test_snooze_needs_a_future_time_or_until_reply(self):
 		name = self.item(self.inbound(AGENT), AGENT)

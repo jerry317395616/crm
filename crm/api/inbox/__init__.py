@@ -6,9 +6,11 @@ from crm.api.inbox import actions
 from crm.api.inbox.items import InboxQuery, check_page_length
 from crm.api.inbox.realtime import get_counts as get_user_counts
 from crm.api.inbox.unmatched import link as unmatched
+from crm.api.inbox.unmatched.matches import get_possible_matches as get_unmatched_matches
 from crm.api.inbox.unmatched.pane import get_sender_messages as get_unmatched_messages
 from crm.api.inbox.unmatched.rows import get_row as get_unmatched_row
 from crm.api.inbox.unmatched.rows import get_rows as get_unmatched_rows
+from crm.api.inbox.views import get_view_counts as get_pinned_view_counts
 
 Folder = Literal["Inbox", "Snoozed", "Done", "Unmatched"]
 Scope = Literal["me", "unassigned", "all", "user"]
@@ -21,6 +23,7 @@ def get_items(
 	scope: Scope = "me",
 	user: str | None = None,
 	channel: Channel | None = None,
+	unread: bool = False,
 	start: int = 0,
 	page_length: int = 20,
 ) -> list[dict]:
@@ -29,23 +32,27 @@ def get_items(
 	One item is one lead or deal in one user's Inbox; `user` is empty for Unassigned. Each row has
 	the item fields (`name`, `user`, `reference_doctype`, `reference_name`, `status`,
 	`snoozed_until`, `until_reply`, `is_read`, `last_message_at`, `last_channel`, `last_preview`,
-	`last_source_doctype`, `last_source_name`, `sender`, `sender_name`) and the record's `title`.
-	`sender` is the email address or phone number the latest message came from, `sender_name` the
-	person's name (empty when unknown).
+	`last_source_doctype`, `last_source_name`, `sender`, `sender_name`), the record's `title` and
+	`email_count`. `sender` is the email address or phone number the latest message came from,
+	`sender_name` the person's name (empty when unknown). `email_count` is the emails in the latest
+	email's thread on the record (same subject without Re:/Fwd:, a deal's lead's emails too); 0 when
+	the latest message is no email.
 	The "Unmatched" folder lists the user's own rows for senders that match no lead or deal, from
 	the last 30 days: no reference and no `title`, but `sender` (an email address or an E.164
-	phone number) and `sender_name`; `scope`, `user` and `channel` do not apply.
+	phone number), `sender_name` and `email_count` 0; `scope`, `user`, `channel` and `unread` do
+	not apply.
 	folder: "Inbox" (open), "Snoozed", "Done" or "Unmatched".
 	scope: "me" (the default), "unassigned", "all" (every item the user can see) or "user".
 	user: the teammate whose items to list, with scope "user".
 	channel: only items whose latest message is "Email", "WhatsApp" or "Call".
+	unread: true for unread items only.
 	start: rows to skip, for paging.
 	page_length: rows to return, 1 to 100.
 	"""
 	if folder == "Unmatched":
 		check_page_length(page_length)
 		return get_unmatched_rows(frappe.session.user, start, page_length)
-	return InboxQuery(folder, scope, user, channel).get_rows(start, page_length)
+	return InboxQuery(folder, scope, user, channel, unread).get_rows(start, page_length)
 
 
 @frappe.whitelist(methods=["GET"])
@@ -69,6 +76,18 @@ def get_counts() -> dict:
 	return get_user_counts(frappe.session.user)
 
 
+@frappe.whitelist(methods=["GET"])
+def get_view_counts() -> dict[str, int]:
+	"""Unread open Inbox items in each of the user's pinned saved Inbox views.
+
+	A saved Inbox view is a CRM View Settings row with dt "CRM Inbox Item" and route_name "Inbox";
+	its filters hold the Inbox's own keys: scope, user, channel and unread. A view's count is the
+	leads and deals it lists in the Inbox folder that are unread, with the get_items read check.
+	Returns {<view name>: int}, at most 50 views.
+	"""
+	return get_pinned_view_counts()
+
+
 @frappe.whitelist(methods=["POST"])
 def mark_done(items: list[str]) -> None:
 	"""Mark Inbox items done; a new inbound message brings them back.
@@ -83,12 +102,22 @@ def mark_done(items: list[str]) -> None:
 def snooze(items: list[str], until: str | None = None, until_reply: bool = False) -> None:
 	"""Hide the user's own Inbox items until a time or until the customer replies.
 
-	A new inbound message always ends the snooze.
+	A new inbound message always ends the snooze. Snoozed items take the new time; a done item fails.
 	items: CRM Inbox Item names, at most 100.
 	until: a future datetime ("2026-12-17 09:00:00") when they come back.
 	until_reply: true to keep them snoozed until a new inbound message.
 	"""
 	actions.snooze(items, until, until_reply)
+
+
+@frappe.whitelist(methods=["POST"])
+def unsnooze(items: list[str]) -> None:
+	"""Move the user's own snoozed Inbox items back to the Inbox now.
+
+	Their read state stays. Items already back in the Inbox stay as they are; a done item fails.
+	items: CRM Inbox Item names, at most 100.
+	"""
+	actions.unsnooze(items)
 
 
 @frappe.whitelist(methods=["POST"])
@@ -122,6 +151,23 @@ def get_sender_messages(item: str, channel: Channel) -> list[dict]:
 	channel: "Email", "WhatsApp" or "Call".
 	"""
 	return get_unmatched_messages(item, channel)
+
+
+@frappe.whitelist(methods=["GET"])
+def get_possible_matches(item: str, limit: int = 5) -> list[dict]:
+	"""Leads and deals that may be an Unmatched row's sender, best first.
+
+	Looks for the sender's exact email address (on the lead, the deal or a contact of the deal),
+	the same phone number in any format, the same company email domain (not free mail such as
+	gmail.com; on a lead, deal, contact or organization website) and a similar name. A contact
+	stands for its deals and a converted lead for its deal; only records the user can write come.
+	Rows: {"doctype": "CRM Lead" | "CRM Deal", "name", "title", "status", "reason": "email" |
+	"phone" | "domain" | "name", "matched_on"}: one per record, its strongest reason, then the newest
+	first; `matched_on` is the address, the number as stored, the domain or the stored name.
+	item: the user's own Unmatched CRM Inbox Item.
+	limit: rows to return, 1 to 10.
+	"""
+	return get_unmatched_matches(item, limit)
 
 
 @frappe.whitelist(methods=["POST"])

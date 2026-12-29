@@ -24,6 +24,17 @@ export function getCallStatusLabel(status, type) {
   return status ? __(status) : status
 }
 
+/** A call party's name, else their number: the server names a number it matched to no one "Unknown". */
+export function getCallPartyName(party, number) {
+  const label = party?.label
+  return (label !== 'Unknown' && label) || number || label || ''
+}
+
+/** A number's last ten digits: the same number with or without its country code. */
+export function phoneDigits(phone) {
+  return (phone || '').replace(/\D/g, '').slice(-10)
+}
+
 /** "+14155550123" as "+1 415 555 0123"; another number is grouped by its last four digits. */
 export function formatPhone(value) {
   if (!value) return ''
@@ -32,9 +43,9 @@ export function formatPhone(value) {
     ? GROUPED_CODES.find((c) => digits.startsWith(c))
     : null
   const number = code ? digits.slice(code.length) : digits
-  return [code && `+${code}`, ...groupDigits(number, code)]
-    .filter(Boolean)
-    .join(' ')
+  const grouped = groupDigits(number, code).join(' ')
+  if (code) return `+${code} ${grouped}`
+  return String(value).startsWith('+') ? `+${grouped}` : grouped
 }
 
 function groupDigits(number, code) {

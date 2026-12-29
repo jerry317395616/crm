@@ -40,14 +40,35 @@
         </template>
       </Badge>
       <div class="ml-auto flex shrink-0 items-center gap-2">
-        <!-- a teammate's item is theirs: who holds it, in Done and Snooze's place -->
+        <!-- a teammate's item is theirs: who holds it, in Done and Snooze's place;
+             a user who may assign the record hands it to someone else from there -->
+        <InboxReassign
+          v-if="isTeammates && canAssign"
+          :holder="item.user"
+          :acting="acting"
+          @reassign="reassignTo"
+        />
         <div
-          v-if="!isOwn && !isUnassigned"
+          v-else-if="isTeammates"
           class="flex min-w-0 items-center gap-2 text-base text-ink-gray-8"
         >
           <UserAvatar :user="item.user" size="sm" class="shrink-0" hideStatus />
           <span class="truncate"><PersonHoverCard :user="item.user" /></span>
         </div>
+        <ShortcutTooltip
+          :label="isInboxDetailsOpen ? __('Hide details') : __('Show details')"
+          :combo="getShortcutCombo(SHORTCUTS.inboxDetails)"
+        >
+          <Button
+            variant="ghost"
+            icon="lucide-panel-right"
+            :label="
+              isInboxDetailsOpen ? __('Hide details') : __('Show details')
+            "
+            :aria-pressed="isInboxDetailsOpen"
+            @click="toggleInboxDetails"
+          />
+        </ShortcutTooltip>
         <Button
           variant="ghost"
           icon="lucide-external-link"
@@ -55,10 +76,12 @@
           :route="itemRoute(item)"
         />
         <InboxSnooze
-          v-if="isOwn"
+          v-if="canSnooze"
           ref="snoozeMenu"
           :label="item.status === 'Snoozed' ? getSnoozeLabel(item) : ''"
+          :snoozed="item.status === 'Snoozed'"
           @snooze="snooze(item, $event)"
+          @unsnooze="unsnooze(item)"
         />
         <ShortcutTooltip
           v-if="canDone"
@@ -109,39 +132,7 @@
       </TabList>
     </Tabs>
 
-    <!-- the thread's shape: a subject label, two folded cards, an open one -->
-    <div
-      v-if="isLoading"
-      class="flex w-full flex-col gap-2 pt-5"
-      :class="isPhone ? 'px-3' : 'px-5'"
-      aria-busy="true"
-    >
-      <Skeleton class="mb-1 h-3.5 w-48 rounded-1" />
-      <div
-        v-for="width in [220, 160]"
-        :key="width"
-        class="flex h-12 items-center gap-3 rounded-6 border border-outline-gray-2 px-4"
-      >
-        <Skeleton class="size-6 rounded-full" />
-        <Skeleton class="h-2.5 w-24 rounded-1" />
-        <Skeleton class="h-2.5 rounded-1" :style="{ width: `${width}px` }" />
-        <span class="flex-1" />
-        <Skeleton class="h-2.5 w-10 rounded-1" />
-      </div>
-      <div
-        class="flex flex-col gap-4 rounded-6 border border-outline-gray-2 px-4 py-3"
-      >
-        <div class="flex items-center gap-3">
-          <Skeleton class="size-10 rounded-full" />
-          <div class="flex flex-col gap-2">
-            <Skeleton class="h-2.5 w-32 rounded-1" />
-            <Skeleton class="h-2.5 w-48 rounded-1" />
-          </div>
-        </div>
-        <Skeleton class="h-2.5 w-full rounded-1" />
-        <Skeleton class="h-2.5 w-4/5 rounded-1" />
-      </div>
-    </div>
+    <InboxPaneSkeleton v-if="isLoading" />
     <EmptyState
       v-else-if="!tabs.length"
       inline
@@ -161,9 +152,11 @@
         v-if="tab === 'email'"
         key="email"
         :emails="channelRows.email"
+        :linkedEmail="route.query.email"
         :record="record"
         :user="userEmail"
         :bottomInset="composerInset"
+        :older="olderEmails"
         @changed="timeline.reload()"
       />
       <!-- the record page's WhatsApp tab, on @whatsapp/ui, fed the pane's messages -->
@@ -177,7 +170,7 @@
           :doctype="record.doctype"
           :docname="record.name"
           :doc="doc"
-          :messages="messages"
+          :recordMessages="recordMessages"
         />
       </div>
       <InboxCalls
@@ -186,10 +179,20 @@
         :calls="channelRows.calls"
         :notes="channelRows.notes"
         :record="record"
+        @changed="timeline.reload()"
       />
     </KeepAlive>
 
     <template v-if="isPhone">
+      <!-- the ⋯ menu's Details: the details panel's sections in a sheet -->
+      <BottomSheet
+        v-model:open="showDetails"
+        :title="isDeal ? __('Deal details') : __('Lead details')"
+      >
+        <div class="pb-6">
+          <InboxDetails :record="record" />
+        </div>
+      </BottomSheet>
       <!-- empty: tells the email writer the record is open; it opens as a sheet -->
       <RecordEmailDock
         class="hidden"
@@ -197,23 +200,59 @@
         :name="record.name"
       />
       <div
+        v-if="hasPhoneBar"
+        ref="phoneBar"
         class="mt-auto flex shrink-0 items-center gap-2 border-t border-outline-gray-2 bg-surface-base px-3 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))]"
         role="toolbar"
         :aria-label="__('Actions')"
       >
         <!-- a teammate's item is theirs: who holds it, in Done and Snooze's place -->
+        <UserPickerSheet
+          v-if="isTeammates && canAssign"
+          :title="__('Reassign')"
+          :picked="[item.user]"
+          offerMe
+          @pick="reassignTo"
+        >
+          <Button
+            variant="ghost"
+            class="min-w-0"
+            :loading="acting"
+            :aria-label="
+              __('Reassign from {0}', [users.getUserLabel(item.user)])
+            "
+          >
+            <template #prefix>
+              <UserAvatar
+                :user="item.user"
+                size="sm"
+                class="shrink-0"
+                hideStatus
+              />
+            </template>
+            <span class="truncate">{{ users.getUserLabel(item.user) }}</span>
+            <template #suffix>
+              <span
+                class="lucide-chevron-down size-4 shrink-0 text-ink-gray-5"
+                aria-hidden="true"
+              />
+            </template>
+          </Button>
+        </UserPickerSheet>
         <div
-          v-if="!isOwn && !isUnassigned"
+          v-else-if="isTeammates"
           class="flex min-w-0 items-center gap-2 text-base text-ink-gray-8"
         >
           <UserAvatar :user="item.user" size="sm" class="shrink-0" hideStatus />
-          <span class="truncate">{{ users.getUserLabel(item.user) }}</span>
+          <span class="truncate"><PersonHoverCard :user="item.user" /></span>
         </div>
         <InboxSnooze
-          v-if="isOwn"
+          v-if="canSnooze"
           ref="snoozeMenu"
           :label="item.status === 'Snoozed' ? getSnoozeLabel(item) : ''"
+          :snoozed="item.status === 'Snoozed'"
           @snooze="snooze(item, $event)"
+          @unsnooze="unsnooze(item)"
         />
         <Button
           v-if="canDone"
@@ -243,6 +282,7 @@
       :title="replyTo"
       :canEmail="true"
       :canComment="false"
+      :emailShortcut="SHORTCUTS.inboxReply"
       fullWidth
       :shown="isComposerShown"
       @sent="timeline.reload()"
@@ -254,9 +294,13 @@
 import WhatsAppTab from '@/components/Activities/WhatsAppTab.vue'
 import DropdownSheet from '@/components/DropdownSheet.vue'
 import RecordComposer from '@/components/GenericRecord/RecordComposer.vue'
+import UserPickerSheet from '@/components/GenericRecord/people/UserPickerSheet.vue'
 import IndicatorIcon from '@/components/Icons/IndicatorIcon.vue'
 import InboxCalls from '@/components/Inbox/InboxCalls.vue'
+import InboxDetails from '@/components/Inbox/InboxDetails.vue'
 import InboxEmailThread from '@/components/Inbox/InboxEmailThread.vue'
+import InboxPaneSkeleton from '@/components/Inbox/InboxPaneSkeleton.vue'
+import InboxReassign from '@/components/Inbox/InboxReassign.vue'
 import InboxSnooze from '@/components/Inbox/InboxSnooze.vue'
 import PersonHoverCard from '@/components/Inbox/PersonHoverCard.vue'
 import LayoutHeader from '@/components/LayoutHeader.vue'
@@ -265,9 +309,16 @@ import ShortcutTooltip from '@/components/ShortcutTooltip.vue'
 import UserAvatar from '@/components/UserAvatar.vue'
 import { callEnabled } from '@/composables/telephony'
 import { useInboxActions } from '@/composables/inboxActions'
+import {
+  isInboxDetailsOpen,
+  toggleInboxDetails,
+} from '@/composables/inboxDetails'
 import { provideRecordPeople } from '@/composables/inboxPeople'
+import { useCallPillBand } from '@/composables/callPill'
 import { isPhone } from '@/composables/phone'
+import { useToastsAbovePhoneBar } from '@/composables/phoneShell'
 import { onRecordEmailSent, openRecordEmail } from '@/composables/recordEmail'
+import { useRecordMessages } from '@/composables/recordMessages'
 import { useShortcut } from '@/composables/useKeyboardShortcuts'
 import { focusWhatsAppMessage, whatsappEnabled } from '@/composables/whatsapp'
 import { useDocument } from '@/data/document'
@@ -278,12 +329,13 @@ import { statusesStore } from '@/stores/statuses'
 import { usersStore } from '@/stores/users'
 import {
   channelIcon,
-  channelTab,
+  getDefaultPaneTab,
   getAddressNames,
   getPaneTabs,
   getSenderName,
   getShownTab,
   getSnoozeLabel,
+  isReplyAll,
   itemRoute,
 } from '@/utils/inbox'
 import { SHORTCUTS, getShortcutCombo } from '@/utils/shortcuts'
@@ -294,7 +346,14 @@ import {
   replyDraft,
 } from '@framework/ui/components/Composer'
 import { useMessages } from '@whatsapp/ui'
-import { Badge, Button, Skeleton, TabList, TabTrigger, Tabs } from 'frappe-ui'
+import {
+  Badge,
+  BottomSheet,
+  Button,
+  TabList,
+  TabTrigger,
+  Tabs,
+} from 'frappe-ui'
 import { computed, ref, useTemplateRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -303,8 +362,8 @@ const props = defineProps({
   item: { type: Object, required: true },
 })
 
-/** `removed`: the item left the list, done or snoozed; `back`: a phone's back arrow. */
-const emit = defineEmits(['removed', 'back'])
+/** `removed`: the item left the list, done or snoozed; `reassigned`: another user holds it now; `back`: a phone's back arrow. */
+const emit = defineEmits(['removed', 'reassigned', 'back'])
 
 const route = useRoute()
 const router = useRouter()
@@ -322,12 +381,20 @@ const isDeal = record.doctype === 'CRM Deal'
 const recordLabel = isDeal ? __('deal') : __('lead')
 const isOwn = computed(() => props.item.user === user)
 const isUnassigned = computed(() => !props.item.user)
-// a teammate's item is theirs to close; a done one has nothing to close
+const isTeammates = computed(() => !isOwn.value && !isUnassigned.value)
+const isDone = computed(() => props.item.status === 'Done')
+// a teammate's item is theirs to close; a done one has nothing to close or snooze
 const canDone = computed(
-  () => (isOwn.value || isUnassigned.value) && props.item.status !== 'Done',
+  () => (isOwn.value || isUnassigned.value) && !isDone.value,
 )
+const canSnooze = computed(() => isOwn.value && !isDone.value)
 
-const { document } = useDocument(record.doctype, record.name)
+const { document, assignees, permissions } = useDocument(
+  record.doctype,
+  record.name,
+)
+// assigning a record needs write permission on it, as on its page
+const canAssign = computed(() => Boolean(permissions.data?.permissions?.write))
 const doc = computed(() => document.doc || {})
 // the statuses store keeps each colour as its text class
 const statusDot = computed(() => {
@@ -337,20 +404,24 @@ const statusDot = computed(() => {
   return found?.color ? { class: found.color } : null
 })
 
-const { timeline } = useRecordActivities(record.doctype, record.name, $socket)
+const { timeline, olderEmails } = useRecordActivities(
+  record.doctype,
+  record.name,
+  $socket,
+)
+// on a phone, a minimized call's bar and the toasts sit above the action bar
+const phoneBar = useTemplateRef('phoneBar')
+useCallPillBand(phoneBar, () => isPhone.value && hasPhoneBar.value)
+useToastsAbovePhoneBar(phoneBar)
 provideRecordPeople(record, doc)
 
-// a deal also has the messages logged on the lead it was converted from
-const references = computed(() => {
-  const list = [[record.doctype, record.name]]
-  if (isDeal && doc.value.lead) list.push(['CRM Lead', doc.value.lead])
-  return list
-})
-const messages = useMessages({
-  references,
-  to: () => doc.value.mobile_no,
-  enabled: whatsappEnabled,
-})
+const recordMessages = useRecordMessages(
+  useMessages,
+  record.doctype,
+  record.name,
+  doc,
+)
+const { messages, recipient: whatsappRecipient } = recordMessages
 
 // the record's rows per channel; a call's note is among the notes
 const channelRows = computed(() => {
@@ -393,18 +464,21 @@ const isLoaded = computed(
 )
 
 // the item's channel is the default tab and stays out of the address
-const defaultTab = channelTab(props.item.last_channel)
+const defaultTab = computed(() => getDefaultPaneTab(props.item, route.query))
 const tab = computed({
   get: () =>
     getShownTab({
       query: route.query.tab,
-      fallback: defaultTab,
+      fallback: defaultTab.value,
       tabs: tabs.value,
       loaded: isLoaded.value,
     }),
   set: (value) =>
     router.replace({
-      query: { ...route.query, tab: value === defaultTab ? undefined : value },
+      query: {
+        ...route.query,
+        tab: value === defaultTab.value ? undefined : value,
+      },
     }),
 })
 const isLoading = computed(
@@ -418,16 +492,28 @@ const isComposerShown = computed(
 const replyByWhatsApp = computed(
   () =>
     tab.value === 'whatsapp' &&
-    Boolean(doc.value.mobile_no) &&
+    Boolean(whatsappRecipient.value) &&
     messages.messages.length > 0 &&
     !messages.needsAccount,
 )
 const composerInset = ref(0)
 
-// Done, Snooze and Assign to me each take the item out of this list
-const { acting, markDone, snooze, assignToMe } = useInboxActions(() =>
-  emit('removed', props.item.name),
-)
+// Done, Snooze, Move back to Inbox and Assign to me take the item out of this list
+const { acting, markDone, snooze, unsnooze, assignToMe, reassign } =
+  useInboxActions(() => emit('removed', props.item.name))
+
+// the assignees are read afresh: whether the holder is one decides what to unassign
+async function reassignTo(to) {
+  if (to === props.item.user) return
+  const getAssignees = async () => {
+    await assignees.reload()
+    return (assignees.data || []).map((assignee) => assignee.name)
+  }
+  if (await reassign(props.item, to, getAssignees)) {
+    assignees.reload().catch(() => {})
+    emit('reassigned', props.item.name)
+  }
+}
 
 // the solid button: the next step the item asks for, if any
 const nextStep = computed(() => {
@@ -466,12 +552,26 @@ const replyTo = computed(() => {
   return props.item.title || props.item.reference_name
 })
 
-// R answers on the shown tab: WhatsApp's input, else a reply to the latest email
+// R answers on the shown tab: WhatsApp's input, else the latest email's Reply or Reply all, as its card offers
 const composer = useTemplateRef('composer')
 const canReply = computed(
   () =>
     Boolean(document.doc) &&
     (tab.value === 'email' || !tabs.value.length || replyByWhatsApp.value),
+)
+const latestEmail = computed(() =>
+  channelRows.value.email
+    .filter(
+      (row) =>
+        row.data && !row.pending && row.data.deliveryStatus !== 'Scheduled',
+    )
+    .sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''))
+    .at(-1),
+)
+const isReplyingAll = computed(
+  () =>
+    Boolean(latestEmail.value) &&
+    isReplyAll(latestEmail.value.data, userEmail.value),
 )
 function reply() {
   // the WhatsApp tab focuses its input, as Activity's WhatsApp message does
@@ -479,10 +579,7 @@ function reply() {
     focusWhatsAppMessage.value = true
     return
   }
-  const email = channelRows.value.email
-    .filter((row) => !row.pending && row.data?.deliveryStatus !== 'Scheduled')
-    .sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''))
-    .at(-1)
+  const email = latestEmail.value
   // a phone has no composer band: a new email opens the writer's sheet
   if (!email)
     return isPhone.value
@@ -491,7 +588,7 @@ function reply() {
   openEmail(
     record.doctype,
     record.name,
-    replyDraft(email, userEmail.value, false),
+    replyDraft(email, userEmail.value, isReplyingAll.value),
   )
 }
 
@@ -500,8 +597,15 @@ function reply() {
 const phoneStep = computed(() => {
   if (nextStep.value) return nextStep.value
   if (isLoading.value || !canReply.value || replyByWhatsApp.value) return null
-  return { label: __('Reply'), icon: 'lucide-reply', onClick: reply }
+  return isReplyingAll.value
+    ? { label: __('Reply all'), icon: 'lucide-reply-all', onClick: reply }
+    : { label: __('Reply'), icon: 'lucide-reply', onClick: reply }
 })
+// an own done item may have nothing to act on: no empty bar then
+const hasPhoneBar = computed(
+  () =>
+    isTeammates.value || canSnooze.value || canDone.value || !!phoneStep.value,
+)
 // desktop's composer reloads it on its own `sent`
 onRecordEmailSent(
   record.doctype,
@@ -509,8 +613,14 @@ onRecordEmailSent(
   () => isPhone.value && timeline.reload(),
 )
 
-// the phone header's ⋯: the record and the item's link
+// the phone header's ⋯: the record's details, the record and the item's link
+const showDetails = ref(false)
 const phoneMenu = computed(() => [
+  {
+    label: __('Details'),
+    icon: 'lucide-panel-right',
+    onClick: () => (showDetails.value = true),
+  },
   {
     label: __('Open {0}', [recordLabel]),
     icon: 'lucide-external-link',
@@ -531,8 +641,13 @@ useShortcut({
 })
 useShortcut({
   shortcut: SHORTCUTS.inboxSnooze,
-  enabled: () => isOwn.value && !acting.value,
+  enabled: () => canSnooze.value && !acting.value,
   action: () => snoozeMenu.value?.open(),
+})
+useShortcut({
+  shortcut: SHORTCUTS.inboxDetails,
+  enabled: () => !isPhone.value,
+  action: toggleInboxDetails,
 })
 useShortcut({
   shortcut: SHORTCUTS.inboxReply,

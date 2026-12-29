@@ -6549,6 +6549,19 @@ var SHORTCUTS = {
 	inboxPrevious: {
 		key: "k",
 		scope: "inbox"
+	},
+	inboxDetails: {
+		key: "]",
+		shift: "any",
+		scope: "inbox"
+	},
+	inboxDiscard: {
+		key: "e",
+		scope: "inbox"
+	},
+	inboxLink: {
+		key: "l",
+		scope: "inbox"
 	}
 };
 var LETTER = /^[a-z]$/i;

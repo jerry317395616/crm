@@ -3,6 +3,7 @@ import { usersStore } from '@/stores/users'
 import { sessionStore } from '@/stores/session'
 import { viewsStore } from '@/stores/views'
 import { getLandingPage, landingRoute, viewRoute } from '@/utils/landingPage'
+import { getInboxViewRoute } from '@/utils/inbox'
 import {
   BUILT_IN_PAGES,
   STANDARD_VIEW_TYPES,
@@ -29,7 +30,12 @@ function needsSetup() {
 }
 
 function getSetupRedirect(to) {
-  if (to.name === 'Setup') return needsSetup() ? null : { name: 'Home' }
+  if (to.name === 'Setup') {
+    // landing on Setup counts as the check, so "Finish later" can leave it
+    setupChecked = true
+    // a completed Flow setup with steps left opens again from Home's setup line
+    return needsSetup() || window.flow_setup_eligible ? null : { name: 'Home' }
+  }
   if (setupChecked) return null
   setupChecked = true
   return needsSetup() ? { name: 'Setup' } : null
@@ -66,14 +72,16 @@ const routes = [
     name: 'Notifications',
     component: () => import('@/pages/MobileNotification.vue'),
   },
-  // the folder and the open item are in the path (/inbox/snoozed/<item>), scope,
-  // user and channel in the query (?scope=user&user=<id>&channel=WhatsApp); one
-  // key keeps the page mounted while they change
+  // the folder and the open item are in the path (/inbox/snoozed/<item>,
+  // /inbox/unmatched/<item>), scope, user, channel, unread and a saved view in
+  // the query (?scope=user&user=<id>&channel=WhatsApp); one key keeps the page
+  // mounted while they change
   {
-    path: '/inbox/:folder(snoozed|done)?/:item?',
+    path: '/inbox/:folder(snoozed|done|unmatched)?/:item?',
     name: 'Inbox',
     component: () => import('@/pages/Inbox.vue'),
     meta: { viewKey: 'inbox' },
+    beforeEnter: getInboxDefaultViewRedirect,
   },
   {
     path: '/dashboard',
@@ -243,7 +251,7 @@ const routes = [
   {
     path: '/setup',
     name: 'Setup',
-    component: () => import('@/pages/Setup.vue'),
+    component: () => import('@/pages/SetupEntry.vue'),
   },
   {
     path: '/:invalidpath(.*)*',
@@ -265,6 +273,18 @@ async function mobileHomeRoute() {
 
   const defaultView = getDefaultView()
   return (defaultView && viewRoute(defaultView)) || { name: 'Leads' }
+}
+
+// the bare Inbox, entered from another page, opens the user's default saved view
+// (inside the Inbox, picking Assigned to me must not bring it back)
+export async function getInboxDefaultViewRedirect(to) {
+  if (Object.keys(to.query).length || to.params.item) return
+  const { views, getDefaultView } = viewsStore()
+  await views.promise
+  const view = getDefaultView('Inbox')
+  if (!view || view.is_standard) return
+  const { query } = getInboxViewRoute(view)
+  return { name: to.name, params: to.params, query, replace: true }
 }
 
 async function landingPageRoute() {
@@ -385,6 +405,22 @@ let router = createRouter({
   routes,
 })
 
+// a page script changed since this tab loaded: the next page reloads once its URL is in place
+let pageScriptsChanged = false
+
+/** A page script was saved: the next page this tab opens loads it. */
+export function reloadOnNextPage() {
+  pageScriptsChanged = true
+}
+
+// a tab keeps a record's scripts once built; a record with unsaved changes holds the reload off
+async function reloadForChangedScripts(to, from, failure) {
+  if (!pageScriptsChanged || failure || from === START_LOCATION) return
+  if (to.path === from.path) return
+  const { hasUnsavedDocuments } = await import('@/data/document')
+  if (!hasUnsavedDocuments()) window.location.reload()
+}
+
 router.beforeEach(async (to, from, routerNext) => {
   const next = (redirect) => routerNext(withLayerHash(to, redirect))
   router.previousRoute = from
@@ -445,8 +481,9 @@ router.beforeEach(async (to, from, routerNext) => {
   }
 })
 
-router.afterEach((to, from, failure) =>
-  afterRecordDialogNavigation(router, to, from, failure),
-)
+router.afterEach((to, from, failure) => {
+  afterRecordDialogNavigation(router, to, from, failure)
+  reloadForChangedScripts(to, from, failure)
+})
 
 export default router

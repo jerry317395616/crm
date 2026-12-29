@@ -40,9 +40,13 @@ vi.mock('@/stores/inbox', () => ({ inboxStore: () => inbox }))
 const { useInboxItems } = await import('@/composables/inboxItems')
 
 let scope
-function setup(rows, filters = ref({ folder: 'Inbox', scope: 'me' })) {
+function setup(
+  rows,
+  filters = ref({ folder: 'Inbox', scope: 'me' }),
+  options = {},
+) {
   scope = effectScope()
-  const list = scope.run(() => useInboxItems(filters))
+  const list = scope.run(() => useInboxItems(filters, options))
   list.items.value.setData(rows)
   return list
 }
@@ -125,13 +129,86 @@ describe('useInboxItems paging during a refresh', () => {
     expect(toast.error).toHaveBeenCalledOnce()
   })
 
-  it('a reconnect reloads any list; an update only the own ones', async () => {
-    setup(makeRows(0, 10), ref({ folder: 'Inbox', scope: 'user', user: 'b' }))
-    inbox.lastUpdate = { items: ['item-1'] }
-    await flush()
-    expect(requests).toHaveLength(0)
+  it('a reconnect reloads any list', async () => {
+    setup(makeRows(0, 10), ref({ folder: 'Inbox', scope: 'me' }))
     inbox.lastUpdate = { items: [], reconnected: true }
     await flush()
     expect(requests).toHaveLength(1)
+  })
+
+  it.each(['unassigned', 'user', 'all'])(
+    "changes of others' items reload a %s list once per 2 s",
+    async (listScope) => {
+      vi.useFakeTimers()
+      setup(
+        makeRows(0, 10),
+        ref({ folder: 'Inbox', scope: listScope, user: 'b' }),
+      )
+      for (let i = 0; i < 3; i++) {
+        inbox.lastUpdate = { items: [] }
+        await nextTick()
+        await vi.advanceTimersByTimeAsync(500)
+      }
+      expect(requests).toHaveLength(0)
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(requests).toHaveLength(1)
+      vi.useRealTimers()
+    },
+  )
+
+  it("an Assigned to me list skips a change of others' items, and reloads for its own", async () => {
+    vi.useFakeTimers()
+    setup(makeRows(0, 10), ref({ folder: 'Inbox', scope: 'me' }))
+    inbox.lastUpdate = { items: [] }
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(3000)
+    vi.useRealTimers()
+    expect(requests).toHaveLength(0)
+    inbox.lastUpdate = { items: ['item-1'] }
+    await flush()
+    expect(requests).toHaveLength(1)
+  })
+
+  it('an Unassigned list reloads when the user takes one of its items', async () => {
+    setup(makeRows(0, 10), ref({ folder: 'Inbox', scope: 'unassigned' }))
+    inbox.lastUpdate = { items: ['item-1'] }
+    await flush()
+    expect(requests).toHaveLength(1)
+  })
+
+  it('an Unread only list pages past the rows read here', async () => {
+    const filters = ref({ folder: 'Inbox', scope: 'me', unread: true })
+    const { items, loadMore } = setup(makeRows(0, 50), filters)
+    items.value.data[0].is_read = 1
+    items.value.data[1].is_read = 1
+    loadMore()
+    await flush()
+    expect(requests[0].params).toMatchObject({ unread: true, start: 48 })
+  })
+})
+
+describe('useInboxItems while not live', () => {
+  it('an update reloads nothing until the list is live again', async () => {
+    const isLive = ref(false)
+    setup(makeRows(0, 1), undefined, { isLive: () => isLive.value })
+    inbox.lastUpdate = { items: ['item-0'] }
+    await flush()
+    expect(requests).toHaveLength(0)
+    isLive.value = true
+    inbox.lastUpdate = { items: ['item-0'] }
+    await flush()
+    expect(requests).toHaveLength(1)
+  })
+})
+
+describe('useInboxItems after a failed load', () => {
+  it('a refresh that works clears the error', async () => {
+    const { items, refresh } = setup(null)
+    items.value.error = { message: 'Timeout' }
+    refresh()
+    await flush()
+    await answer(0, [])
+    expect(items.value.error).toBeNull()
+    expect(items.value.data).toEqual([])
   })
 })

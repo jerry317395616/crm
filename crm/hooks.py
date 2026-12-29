@@ -99,6 +99,7 @@ jinja = {"methods": ["crm.utils.site_url.get_site_url"]}
 before_install = "crm.install.before_install"
 after_install = [
 	"crm.install.after_install",
+	"crm.install.mark_setup_started",
 	"crm.api.connector.ensure_gateway_client",
 	"frappe.search.sqlite_search.build_index_in_background",
 ]
@@ -139,6 +140,9 @@ permission_query_conditions = {
 	"CRM Lead": "crm.permissions.org_hierarchy.get_lead_permission_query_conditions",
 	"CRM Deal": "crm.permissions.org_hierarchy.get_deal_permission_query_conditions",
 	"CRM Call Log": "crm.permissions.org_hierarchy.get_call_log_permission_query_conditions",
+	"FCRM Note": "crm.permissions.reference_records.get_note_permission_query_conditions",
+	"CRM Task": "crm.permissions.reference_records.get_task_permission_query_conditions",
+	"WA Message": "crm.permissions.reference_records.get_whatsapp_message_permission_query_conditions",
 	"CRM Notification": "crm.fcrm.doctype.crm_notification.crm_notification.get_permission_query_conditions",
 	"CRM Enrichment Run": "crm.domain_enrichment.doctype.crm_enrichment_run.crm_enrichment_run.get_permission_query_conditions",
 	"Data Import": "crm.permissions.data_import.get_permission_query_conditions",
@@ -150,6 +154,9 @@ has_permission = {
 	"CRM Lead": "crm.permissions.org_hierarchy.has_lead_permission",
 	"CRM Deal": "crm.permissions.org_hierarchy.has_deal_permission",
 	"CRM Call Log": "crm.permissions.org_hierarchy.has_call_log_permission",
+	"FCRM Note": "crm.permissions.reference_records.has_note_permission",
+	"CRM Task": "crm.permissions.reference_records.has_task_permission",
+	"WA Message": "crm.permissions.reference_records.has_whatsapp_message_permission",
 	"CRM Notification": "crm.fcrm.doctype.crm_notification.crm_notification.has_permission",
 	"CRM Enrichment Run": "crm.domain_enrichment.doctype.crm_enrichment_run.crm_enrichment_run.has_permission",
 	"Data Import": "crm.permissions.data_import.has_permission",
@@ -297,16 +304,25 @@ doc_events = {
 		"on_update": ["crm.api.activity.comment.on_update"],
 	},
 	"WA Profile": {
-		"validate": ["crm.api.whatsapp_conversation.refuse_second_holder"],
+		"validate": [
+			"crm.permissions.reference_records.validate_profile_links",
+			"crm.api.whatsapp_conversation.refuse_second_holder",
+		],
 	},
 	"WA Message": {
-		"validate": ["crm.api.whatsapp.validate"],
+		"validate": ["crm.api.whatsapp.validate", "crm.permissions.reference_records.validate_reference"],
 		"on_submit": [
 			"crm.api.whatsapp.update_reference_modified",
 			"crm.api.whatsapp.record_interaction",
 			"crm.api.inbox.unmatched.hooks.on_whatsapp_message",
 		],
 		"on_update": ["crm.automation.events.on_whatsapp_message"],
+	},
+	"FCRM Note": {
+		"validate": ["crm.permissions.reference_records.validate_reference"],
+	},
+	"CRM Task": {
+		"validate": ["crm.permissions.reference_records.validate_reference"],
 	},
 	"CRM Deal": {
 		"on_update": [
@@ -326,11 +342,13 @@ doc_events = {
 		"after_rename": ["crm.record_search.on_rename"],
 	},
 	"Sales Order": {
+		"on_submit": ["crm.integrations.erpnext.deal_outcomes.sales_order_submitted"],
 		"before_validate": [
 			"crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings.create_customer_on_sales_order"
 		],
 	},
 	"Quotation": {
+		"on_change": ["crm.integrations.erpnext.deal_outcomes.quotation_changed"],
 		"after_insert": [
 			"crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings.notify_deal_quotation_change"
 		],
@@ -502,6 +520,9 @@ after_migrate = [
 	"crm.install.add_assignment_index",
 	"crm.search_sqlite.refresh_parent_doctypes",
 ]
+
+# Flow (Frappe develop only) syncs these after migrate and app installs
+flow_agents = ["crm.setup.agent.get_agents"]
 
 sqlite_search = [
 	"crm.search_sqlite.CRMSearch",

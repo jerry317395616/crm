@@ -2,14 +2,21 @@ import frappe
 from frappe import _
 from frappe.permissions import add_permission, update_permission_property
 from frappe.query_builder.functions import Count
-from frappe.utils import now
+from frappe.utils import escape_html, now
 from pypika import Criterion
 
 from crm.api.activity.interactions import record
 from crm.api.activity.reply_alerts import Reply
 from crm.api.deprecation import moved_to
 from crm.api.integrations import ui as integrations_ui
-from crm.api.whatsapp_conversation import HOLDER_DOCTYPES, holder, is_crm_account, move
+from crm.api.whatsapp_conversation import (
+	HOLDER_DOCTYPES,
+	ConversationHeldError,
+	describe,
+	holder,
+	is_crm_account,
+	move,
+)
 from crm.integrations.phone_lookup import find_by_phone, find_lead_or_deal_from_number
 from crm.utils import normalize_phone
 
@@ -19,6 +26,14 @@ INTERACTION_DIRECTIONS = {"Incoming": "Inbound", "Outgoing": "Outbound"}
 # declared as the whatsapp app's `whatsapp_managed_doctypes`: CRM creates these itself
 QUICK_CREATE_DOCTYPES = ("CRM Lead", "CRM Deal")
 CONFIRM_PARAM = "confirm_whatsapp_recipient_change"
+# whatsapp's composer endpoints: given a WA Profile name, a send joins that chat without linking it
+COMPOSER_SENDS = frozenset(
+	{
+		"whatsapp.whatsapp.api.messages.send_message",
+		"whatsapp.whatsapp.api.messages.send_template",
+		"whatsapp.whatsapp.api.messages.send_flow",
+	}
+)
 
 
 class WhatsAppRecipientChangeError(frappe.ValidationError):
@@ -47,6 +62,7 @@ def validate(doc, method):
 		return
 
 	held = holder(doc.to)
+	refuse_split_send(doc, held)
 	# A set reference is the sender's choice, or for a Flow response the record that sent the form.
 	if not (doc.reference_doctype and doc.reference_docname):
 		if record := held or _record_for_sender(doc, phone_number):
@@ -55,6 +71,28 @@ def validate(doc, method):
 	if not held and doc.reference_doctype in HOLDER_DOCTYPES and doc.reference_docname:
 		move(doc.to, doc.reference_doctype, doc.reference_docname)
 	_link_contacts(doc.to, phone_number)
+
+
+def refuse_split_send(doc, held: tuple[str, str] | None) -> None:
+	"""A composer send filed under a lead or deal that does not hold its chat would split the chat:
+	the answer arrives on the holder. Background sends, such as Notifications, file as before."""
+	record = (doc.reference_doctype, doc.reference_docname)
+	if not held or held == record or record[0] not in HOLDER_DOCTYPES or not record[1]:
+		return
+	if doc.direction != "Outgoing" or not doc.is_new() or not is_composer_send():
+		return
+	frappe.throw(
+		_("This WhatsApp chat is on {0}, so its replies arrive there. Send from that record.").format(
+			escape_html(describe(*held))
+		),
+		ConversationHeldError,
+	)
+
+
+def is_composer_send() -> bool:
+	"""The request is one of whatsapp's send endpoints, through /api/method or /api/v2/method."""
+	request = getattr(frappe.local, "request", None)
+	return bool(request) and request.path.rstrip("/").rsplit("/", 1)[-1] in COMPOSER_SENDS
 
 
 def _record_for_sender(doc, phone_number: str) -> tuple[str, str] | None:
@@ -144,8 +182,12 @@ def _link_contacts(profile_name: str, phone_number: str) -> None:
 
 
 def update_reference_modified(doc, method=None):
-	"""A sent or received message bumps its lead or deal's modified time, as an email does."""
-	if doc.reference_doctype not in ("CRM Lead", "CRM Deal") or not doc.reference_docname:
+	"""A sent or received message bumps its lead or deal's modified time, as an email does.
+
+	A reaction, added or removed, is not a message: see `record_interaction`."""
+	if doc.reaction is not None or doc.reference_doctype not in ("CRM Lead", "CRM Deal"):
+		return
+	if not doc.reference_docname:
 		return
 	if not frappe.db.get_single_value("FCRM Settings", "update_timestamp_on_new_communication"):
 		return
@@ -155,10 +197,11 @@ def update_reference_modified(doc, method=None):
 
 
 def record_interaction(doc, method=None):
-	"""A reaction is not a message, so it neither asks for nor gives a reply. `creation` and not
-	`timestamp`: the webhook stores an incoming `timestamp` in the server's own time zone, which can
-	differ from the site's, so it does not compare with the time of an email or an outgoing message."""
-	if doc.reaction or not doc.reference_docname:
+	"""A reaction is not a message, so it neither asks for nor gives a reply. Removing one stores an
+	empty `reaction`, and only a message stores none. `creation` and not `timestamp`: the webhook
+	stores an incoming `timestamp` in the server's own time zone, which can differ from the site's,
+	so it does not compare with the time of an email or an outgoing message."""
+	if doc.reaction is not None or not doc.reference_docname:
 		return
 	record(
 		doc.reference_doctype,
@@ -196,8 +239,9 @@ def get_whatsapp_sender(profile: str | None) -> tuple[str | None, str | None]:
 
 
 def count_conversation(doctype: str, docname: str, phone_number: str) -> int:
-	"""Messages the WhatsApp tab of this record shows for the given number: a Deal also
-	shows the messages of the Lead it was converted from."""
+	"""Messages the WhatsApp tab of this record shows for the given number, the same ones the whatsapp
+	app's get_messages shows: a Deal also shows the messages of the Lead it was converted from, and a
+	linked conversation adds its messages filed under nothing or under a document the user can read."""
 	target = normalize_phone(phone_number)
 	if not target:
 		return 0
@@ -224,7 +268,7 @@ def count_conversation(doctype: str, docname: str, phone_number: str) -> int:
 		frappe.qb.from_(Message)
 		.join(Profile)
 		.on(Message.to == Profile.name)
-		.select(Profile.phone_number, Count("*"))
+		.select(Profile.phone_number, Message.reference_doctype, Message.reference_docname, Count("*"))
 		.where(
 			Criterion.any(
 				(Message.reference_doctype == ref_doctype) & (Message.reference_docname == ref_docname)
@@ -232,10 +276,27 @@ def count_conversation(doctype: str, docname: str, phone_number: str) -> int:
 			)
 			| Message.to.isin(linked_profiles)
 		)
-		.groupby(Profile.phone_number)
+		.groupby(Profile.phone_number, Message.reference_doctype, Message.reference_docname)
 	).run()
 
-	return sum(count for phone, count in rows if normalize_phone(phone) == target)
+	readable = dict.fromkeys(references, True)
+	return sum(
+		count
+		for phone, ref_doctype, ref_docname, count in rows
+		if normalize_phone(phone) == target and can_read_filing((ref_doctype, ref_docname), readable)
+	)
+
+
+def can_read_filing(filing: tuple, readable: dict) -> bool:
+	"""True unless the message is filed under a document the user cannot read, as in get_messages."""
+	if not all(filing):
+		return True
+	if filing not in readable:
+		can_read = True
+		if frappe.db.exists(*filing):
+			can_read = frappe.has_permission(filing[0], "read", filing[1])
+		readable[filing] = bool(can_read)
+	return readable[filing]
 
 
 @frappe.whitelist()
@@ -250,35 +311,48 @@ def is_whatsapp_installed():
 	return integrations_ui.is_whatsapp_installed()
 
 
+# What each sales role gets on the whatsapp app's DocTypes. Sales Users get no WA Settings:
+# its API URL and webhook values are for managers.
+SALES_ROLE_ACCESS = {
+	"WA Message": {"Sales Manager": "full", "Sales User": "full"},
+	"WA Template": {"Sales Manager": "full", "Sales User": "full"},
+	# delete_flow deletes only Draft Flows; a plain delete would skip that rule.
+	"WA Flow": {"Sales Manager": "full", "Sales User": "write"},
+	"WA Settings": {"Sales Manager": "full"},
+	# The app creates and links profiles itself.
+	"WA Profile": {"Sales Manager": "full", "Sales User": "read"},
+	# The template form links to accounts, and accounts hold Meta credentials.
+	"WA Account": {"Sales Manager": "full", "Sales User": "read"},
+}
+# Rights each access level adds to read.
+ACCESS_RIGHTS = {
+	"read": (),
+	"write": ("write", "create", "share", "email", "print", "report", "export"),
+	"full": ("write", "create", "delete", "share", "email", "print", "report", "export"),
+}
+
+
 def add_roles():
 	if "whatsapp" not in frappe.get_installed_apps():
 		return
 
-	role_list = ["Sales Manager", "Sales User"]
-	doctypes = [
-		"WA Message",
-		"WA Template",
-		"WA Settings",
-		"WA Profile",
-	]
-	for doctype in installed(doctypes):
-		for role in role_list:
+	remove_sales_user_settings_access()
+	for doctype in installed(list(SALES_ROLE_ACCESS)):
+		for role, access in SALES_ROLE_ACCESS[doctype].items():
 			if frappe.db.exists("Custom DocPerm", {"parent": doctype, "role": role}):
 				continue
-			add_permission(doctype, role, 0, "write")
-			update_permission_property(doctype, role, 0, "create", 1)
-			update_permission_property(doctype, role, 0, "delete", 1)
-			update_permission_property(doctype, role, 0, "share", 1)
-			update_permission_property(doctype, role, 0, "email", 1)
-			update_permission_property(doctype, role, 0, "print", 1)
-			update_permission_property(doctype, role, 0, "report", 1)
-			update_permission_property(doctype, role, 0, "export", 1)
+			add_permission(doctype, role, 0, "read")
+			for right in ACCESS_RIGHTS[access]:
+				update_permission_property(doctype, role, 0, right, 1)
 
-	# Read only: the template form links to accounts and Flows, and accounts hold Meta credentials.
-	for doctype in installed(["WA Account", "WA Flow"]):
-		for role in role_list:
-			if not frappe.db.exists("Custom DocPerm", {"parent": doctype, "role": role}):
-				add_permission(doctype, role, 0, "read")
+
+def remove_sales_user_settings_access():
+	"""A Sales User row can come back with WA Settings itself, such as when it is renamed from
+	frappe_whatsapp's WhatsApp Settings, so every migrate removes it."""
+	filters = {"parent": "WA Settings", "role": "Sales User"}
+	if frappe.db.exists("Custom DocPerm", filters):
+		frappe.db.delete("Custom DocPerm", filters)
+		frappe.clear_cache(doctype="WA Settings")
 
 
 def installed(doctypes: list[str]) -> list[str]:

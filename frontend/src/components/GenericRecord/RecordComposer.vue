@@ -16,6 +16,7 @@
     <!-- docked, a tall writer scrolls inside the band rather than cover the tabs;
          in the feed's column a pill reaches 10px out so its avatar sits on the feed's icon line -->
     <div
+      ref="lane"
       class="flex min-h-0 w-full flex-col px-5"
       :class="
         !fullWidth &&
@@ -113,6 +114,7 @@
         :title="title"
         :canEmail="canEmail && !commentOnly"
         :canComment="canComment"
+        :emailShortcut="emailShortcut"
         :draft="draft"
         :draftText="draftText"
         @open="open"
@@ -124,6 +126,7 @@
 <script setup>
 import CommentWriter from '@/components/CommentWriter.vue'
 import ComposerPill from '@/components/GenericRecord/ComposerPill.vue'
+import { useCallPillBand } from '@/composables/callPill'
 import { onRecordEmailSent, openRecordEmail } from '@/composables/recordEmail'
 import { usersStore } from '@/stores/users'
 import {
@@ -146,6 +149,8 @@ const props = defineProps({
   commentOnly: { type: Boolean, default: false },
   /** Beside Reply the pills offer Comment; the Inbox replies to customers only. */
   canComment: { type: Boolean, default: true },
+  /** The key the pill's Reply tooltip names; the Inbox's own reply key there. */
+  emailShortcut: { type: Object, default: undefined },
   /** The band spans its pane on the pane's own lane, as the Inbox's; else the feed's centered column. */
   fullWidth: { type: Boolean, default: false },
   /** The band shows on the tabs that hold the feed. */
@@ -215,6 +220,8 @@ watch(
 )
 
 onRecordEmailSent(props.doctype, doc.value.name, () => emit('sent'))
+// a minimized call's pill rises above the band where it reaches the corner
+useCallPillBand(useTemplateRef('lane'), () => props.shown)
 
 /** Opens the email or comment writer in place of the other's docked one; `to` sets an email's recipient. */
 function open(kind, to) {

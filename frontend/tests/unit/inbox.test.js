@@ -7,11 +7,13 @@ import {
   fullDateTime,
   getAddressNames,
   getCallLines,
+  getDefaultPaneTab,
   getInboxFilters,
   getPaneTabs,
   getRecipientSummary,
   getRecordHolders,
   getRowSenderName,
+  getRowTitle,
   getSenderName,
   getSnoozeChoices,
   getSnoozeLabel,
@@ -20,9 +22,11 @@ import {
   getSnoozeTimes,
   groupEmailsBySubject,
   inboxTime,
+  isReplyAll,
   itemRoute,
   oneRowPerRecord,
   recordKey,
+  shortDateTime,
   threadSubject,
 } from '@/utils/inbox'
 import { dayjs, dayjsLocal, setConfig } from 'frappe-ui'
@@ -41,6 +45,7 @@ describe('Inbox route', () => {
       scope: 'me',
       user: null,
       channel: null,
+      unread: null,
     })
   })
 
@@ -52,6 +57,7 @@ describe('Inbox route', () => {
       scope: 'user',
       user: 'jbkdafap81',
       channel: 'WhatsApp',
+      unread: null,
     })
     expect(filtersAt('/inbox/done?scope=all').folder).toBe('Done')
   })
@@ -207,6 +213,15 @@ describe('snoozed times', () => {
       'Wed, Dec 16, 2026 · 16:40',
     )
   })
+  it("leaves this year's out of a short full date", () => {
+    window.sysdefaults.time_format = 'HH:mm:ss'
+    expect(shortDateTime('2026-12-16 16:40:00', now)).toBe(
+      'Wed, Dec 16 · 16:40',
+    )
+    expect(shortDateTime('2025-12-16 16:40:00', now)).toBe(
+      'Tue, Dec 16, 2025 · 16:40',
+    )
+  })
 })
 
 describe('getSnoozeTimes', () => {
@@ -241,6 +256,12 @@ describe('pane tabs', () => {
     expect(channelTab('Email')).toBe('email')
     expect(channelTab('WhatsApp')).toBe('whatsapp')
     expect(channelTab('Call')).toBe('calls')
+  })
+
+  it('opens on Email when the address names one email', () => {
+    const item = { last_channel: 'Call' }
+    expect(getDefaultPaneTab(item, {})).toBe('calls')
+    expect(getDefaultPaneTab(item, { email: 'COMM-1' })).toBe('email')
   })
 
   it('has a tab per channel with a message, in fixed order', () => {
@@ -296,65 +317,66 @@ describe('email threads', () => {
   const emails = ['a', 'b', 'c', 'd', 'e', 'f'].map((key, i) =>
     email(key, `2026-12-0${i + 1}`),
   )
-  const fold = (opened = [], expanded = [], folded = []) =>
-    foldEmails(emails, {
-      latest: 'f',
-      opened: new Set(opened),
-      expanded: new Set(expanded),
-      folded: new Set(folded),
+  const fold = (options = {}, thread = emails) =>
+    foldEmails(thread, {
+      opened: new Set(options.opened),
+      folded: new Set(options.folded),
+      expanded: options.expanded,
     }).map((row) =>
       row.kind === 'more'
-        ? `${row.emails.length} more`
+        ? `${row.emails.length} earlier`
         : `${row.kind} ${row.email.key}`,
     )
 
-  it('opens the latest email and keeps the first and last two of more than three folded', () => {
-    expect(fold()).toEqual([
-      'folded a',
-      '2 more',
-      'folded d',
-      'folded e',
-      'open f',
-    ])
+  it('opens the latest email and folds all earlier ones into one row', () => {
+    expect(fold()).toEqual(['5 earlier', 'open f'])
   })
 
-  it('keeps a clicked email open and folds the rest around it', () => {
-    expect(fold(['b'])).toEqual([
+  it('keeps a run of one folded email as a row', () => {
+    expect(fold({}, emails.slice(4))).toEqual(['folded e', 'open f'])
+    expect(fold({ opened: ['b'] })).toEqual([
       'folded a',
       'open b',
-      'folded c',
-      'folded d',
-      'folded e',
-      'open f',
-    ])
-    expect(fold(['a'])).toEqual([
-      'open a',
-      'folded b',
-      '1 more',
-      'folded d',
-      'folded e',
+      '3 earlier',
       'open f',
     ])
   })
 
-  it('folds back an email the user closed, the latest too', () => {
-    expect(fold(['b'], [], ['b', 'f'])).toEqual([
-      'folded a',
-      '3 more',
-      'folded e',
-      'folded f',
-    ])
+  it('folds the latest email back to a row of its own', () => {
+    expect(fold({ folded: ['f'] })).toEqual(['5 earlier', 'folded f'])
   })
 
-  it('shows an expanded run one line per email', () => {
-    expect(fold([], ['c'])).toEqual([
-      'folded a',
-      'folded b',
-      'folded c',
-      'folded d',
-      'folded e',
-      'open f',
-    ])
+  it('keeps a row for an email the user folded back', () => {
+    expect(fold({ folded: ['e'] })).toEqual(['4 earlier', 'folded e', 'open f'])
+  })
+
+  it('leaves every row in place when one opens in an expanded thread', () => {
+    const older = ['x', 'y', 'z'].map((key, i) =>
+      email(key, `2026-11-0${i + 1}`),
+    )
+    // as it is, after a reload with a new email, and with older ones loaded
+    const reloaded = [...emails, email('g', '2026-12-07')]
+    for (const thread of [emails, reloaded, [...older, ...emails]]) {
+      const keys = thread.map((one) => one.key)
+      for (const opened of [[], ...keys.map((key) => [key]), ['a', 'd']]) {
+        const rows = foldEmails(thread, {
+          opened: new Set(opened),
+          expanded: true,
+        })
+        expect(rows.map((row) => row.key)).toEqual(keys)
+        expect(
+          rows.filter((row) => row.kind === 'open').map((row) => row.key),
+        ).toEqual(keys.filter((key, i) => opened.includes(key) || !keys[i + 1]))
+      }
+    }
+  })
+
+  it('keeps the earlier row when older emails join it', () => {
+    const none = { opened: new Set() }
+    const [before] = foldEmails(emails.slice(2), none)
+    const [after] = foldEmails(emails, none)
+    expect([before.emails.length, after.emails.length]).toEqual([3, 5])
+    expect(after.key).toBe(before.key)
   })
 
   it("folds an email's first words without the quoted reply", () => {
@@ -385,59 +407,133 @@ describe('email threads', () => {
     expect(getRecipientSummary(email, 'me@z.com')).toBe('to me, Mark, bo@y.com')
     expect(getRecipientSummary({}, 'me@z.com')).toBe('')
   })
+
+  it('replies to all when a Reply would leave someone out', () => {
+    const user = 'me@z.com'
+    const from = (sender, to, cc) => ({ sender, to, cc, subject: 'Quote' })
+    expect(isReplyAll(from('ana@x.com', 'Me <ME@z.com>'), user)).toBe(false)
+    expect(
+      isReplyAll(from('ana@x.com', 'me@z.com', 'Mark <mark@x.com>'), user),
+    ).toBe(true)
+    expect(isReplyAll(from('ana@x.com', 'me@z.com, mark@x.com'), user)).toBe(
+      true,
+    )
+    // my own email: a Reply already goes to every To
+    expect(isReplyAll(from('me@z.com', 'ana@x.com, bo@y.com'), user)).toBe(
+      false,
+    )
+    expect(isReplyAll(from('me@z.com', 'ana@x.com', 'mark@x.com'), user)).toBe(
+      true,
+    )
+    // a Bcc of my own email; names with no address
+    expect(isReplyAll(from('me@z.com', 'ana@x.com'), user)).toBe(false)
+    expect(
+      isReplyAll({ ...from('me@z.com', 'ana@x.com'), bcc: 'bo@y.com' }, user),
+    ).toBe(true)
+    expect(
+      isReplyAll(
+        from('ana@x.com', 'undisclosed-recipients:;', 'Sales Team'),
+        user,
+      ),
+    ).toBe(false)
+    expect(isReplyAll({}, user)).toBe(false)
+  })
 })
 
-describe('call cards', () => {
+describe('call lines', () => {
   const incoming = {
     type: 'Incoming',
-    from: '+2348031234567',
-    receiver: 'u-ana',
     _caller: { label: 'Daniel Okafor' },
     _receiver: { label: 'Ana Silva' },
   }
-  it('names the caller and the user a missed call rang', () => {
+  const outgoing = {
+    type: 'Outgoing',
+    _caller: { label: 'Ana Silva' },
+    _receiver: { label: 'Daniel Okafor' },
+  }
+
+  it('says whom a missed call rang', () => {
     expect(getCallLines({ ...incoming, status: 'No Answer' })).toEqual({
-      who: { label: 'Daniel Okafor', phone: '+2348031234567', isKnown: true },
-      line: 'Missed call · rang Ana Silva',
+      kind: 'Missed call',
+      detail: 'rang Ana Silva',
     })
-    const rangNoOne = {
-      ...incoming,
-      receiver: null,
-      _receiver: { label: null },
-    }
-    expect(getCallLines({ ...rangNoOne, status: 'No Answer' }).line).toBe(
-      'Missed call',
-    )
+    const rangNoOne = { ...incoming, _receiver: { label: null } }
+    expect(getCallLines({ ...rangNoOne, status: 'No Answer' }).detail).toBe('')
   })
-  it('says who picked up and for how long', () => {
-    const answered = { ...incoming, status: 'Completed', _duration: '5m 12s' }
-    expect(getCallLines(answered).line).toBe(
-      'Incoming call · Ana Silva picked up · 5m 12s',
-    )
-    const outgoing = {
-      type: 'Outgoing',
-      status: 'Completed',
-      to: '+2348031234567',
-      caller: 'u-ana',
-      _caller: { label: 'Ana Silva' },
-      _receiver: { label: 'Daniel Okafor' },
-      _duration: '3m 34s',
-    }
-    expect(getCallLines(outgoing)).toEqual({
-      who: { label: 'Ana Silva', user: 'u-ana' },
-      line: 'Outgoing call · Daniel Okafor picked up · 3m 34s',
+
+  it('says who picked up or called, and for how long', () => {
+    const answered = { status: 'Completed', _duration: '5m 12s' }
+    expect(getCallLines({ ...incoming, ...answered })).toEqual({
+      kind: 'Incoming call',
+      detail: 'Ana Silva picked up · 5m 12s',
+    })
+    expect(getCallLines({ ...outgoing, ...answered })).toEqual({
+      kind: 'Outgoing call',
+      detail: 'Ana Silva called · 5m 12s',
     })
   })
-  it('names an unknown caller by the number', () => {
-    const unknown = {
-      ...incoming,
-      status: 'No Answer',
-      _caller: { label: 'Unknown' },
-    }
-    expect(getCallLines(unknown).who).toEqual({
-      label: '+2348031234567',
-      phone: '+2348031234567',
-      isKnown: false,
+
+  it('says how an unanswered call ended', () => {
+    const detail = (call) => getCallLines(call).detail
+    expect(detail({ ...outgoing, status: 'No Answer' })).toBe(
+      'Ana Silva called · No one picked up',
+    )
+    expect(detail({ ...outgoing, status: 'Busy' })).toBe(
+      'Ana Silva called · Declined',
+    )
+    expect(detail({ ...incoming, status: 'Failed' })).toBe('Failed')
+    expect(detail({ type: 'Incoming' })).toBe('')
+  })
+
+  describe('on a deal', () => {
+    const mark = { label: 'Mark Lee', contact: 'Mark Lee' }
+    const none = { label: 'Unknown' }
+    const from = { ...incoming, _caller: mark, from: '+919820041123' }
+    const to = { ...outgoing, _receiver: mark, to: '+919820041123' }
+    const answered = { status: 'Completed', _duration: '5m 12s' }
+    const missed = { status: 'No Answer' }
+    const detail = (call) => getCallLines(call, 'CRM Deal').detail
+
+    it('names the contact on the other end', () => {
+      expect(getCallLines({ ...from, ...missed }, 'CRM Deal')).toEqual({
+        kind: 'Missed call',
+        detail: 'Mark Lee rang Ana Silva',
+      })
+      expect(detail({ ...from, ...answered })).toBe(
+        'Mark Lee called · Ana Silva picked up · 5m 12s',
+      )
+      expect(detail({ ...to, ...answered })).toBe(
+        'Ana Silva called Mark Lee · 5m 12s',
+      )
+      expect(detail({ ...to, ...missed })).toBe(
+        'Ana Silva called Mark Lee · No one picked up',
+      )
+    })
+
+    it('shows the number when no contact has it, and leaves out what is not known', () => {
+      expect(detail({ ...from, ...missed, _caller: none })).toBe(
+        '+919820041123 rang Ana Silva',
+      )
+      expect(detail({ ...to, ...answered, _receiver: none })).toBe(
+        'Ana Silva called +919820041123 · 5m 12s',
+      )
+      expect(detail({ ...from, ...missed, _receiver: { label: null } })).toBe(
+        'Mark Lee called',
+      )
+      expect(detail({ ...to, ...answered, _caller: { label: null } })).toBe(
+        'called Mark Lee · 5m 12s',
+      )
+      expect(detail({ ...from, ...missed, _caller: none, from: null })).toBe(
+        'rang Ana Silva',
+      )
+    })
+
+    it('leaves the customer out on a lead and for an Unmatched sender', () => {
+      for (const doctype of ['CRM Lead', undefined]) {
+        const lines = (call) => getCallLines(call, doctype).detail
+        expect(lines({ ...from, ...missed })).toBe('rang Ana Silva')
+        expect(lines({ ...to, ...answered })).toBe('Ana Silva called · 5m 12s')
+      }
     })
   })
 })
@@ -453,6 +549,14 @@ describe('people', () => {
     expect(findPerson(people, { label: 'Meera Shah' })).toBe(people[1])
     expect(findPerson(people, { email: 'x@y.com', label: 'Bo' })).toBe(null)
   })
+  it("finds a deal's contact by the ID the server matched, before the number", () => {
+    const contacts = [
+      { contact: 'CT-1', full_name: 'Ana', emails: [], phones: ['9820041123'] },
+      { contact: 'CT-2', full_name: 'Bo', emails: [], phones: ['9820041123'] },
+    ]
+    const who = { contact: 'CT-2', phone: '9820041123', label: 'Bo' }
+    expect(findPerson(contacts, who)).toBe(contacts[1])
+  })
   it("names an email's sender, the user as me", () => {
     const email = (sender, author) => ({ data: { sender }, author })
     expect(getSenderName(email('Priya <p@x.com>'), 'me@z.com')).toBe('Priya')
@@ -463,9 +567,53 @@ describe('people', () => {
   })
 })
 
+describe('getRowTitle', () => {
+  it("takes the sender's name when the record is titled by their address", () => {
+    const row = {
+      reference_doctype: 'CRM Lead',
+      title: 'kevin@hill.dev',
+      sender: 'Kevin@Hill.dev',
+      sender_name: 'Kevin Hill',
+    }
+    expect(getRowTitle(row)).toBe('Kevin Hill')
+    expect(getRowSenderName(row)).toBe('')
+    expect(getRowTitle({ ...row, title: 'kevin' })).toBe('Kevin Hill')
+  })
+
+  it("keeps the record's title otherwise", () => {
+    const lead = { reference_doctype: 'CRM Lead', sender_name: 'Kevin Hill' }
+    expect(
+      getRowTitle({ ...lead, title: 'kevin@hill.dev', sender: 'ana@hill.dev' }),
+    ).toBe('kevin@hill.dev')
+    expect(
+      getRowTitle({
+        ...lead,
+        title: 'kevin@hill.dev',
+        sender: 'kevin@hill.dev',
+        sender_name: '',
+      }),
+    ).toBe('kevin@hill.dev')
+    expect(
+      getRowTitle({ ...lead, title: 'Acme', sender: 'kevin@hill.dev' }),
+    ).toBe('Acme')
+    expect(
+      getRowTitle({
+        ...lead,
+        reference_doctype: 'CRM Deal',
+        title: 'acme',
+        sender: 'acme@acme.com',
+      }),
+    ).toBe('acme')
+  })
+})
+
 describe('getRowSenderName', () => {
   it('names another person, not the row itself', () => {
-    const row = { title: 'Acme Logistics', sender_name: 'Priya Raman' }
+    const row = {
+      reference_doctype: 'CRM Deal',
+      title: 'Acme Logistics',
+      sender_name: 'Priya Raman',
+    }
     expect(getRowSenderName(row)).toBe('Priya Raman')
     expect(
       getRowSenderName({

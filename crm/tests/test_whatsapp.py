@@ -95,6 +95,16 @@ class TestUpdateReferenceModified(IntegrationTestCase):
 		update_reference_modified(self._message(direction="Outgoing"))
 		self.assertNotEqual(self._modified(), "2026-01-01 00:00:00")
 
+	def test_reaction_leaves_the_lead(self):
+		for direction in ("Incoming", "Outgoing"):
+			with self.subTest(direction=direction):
+				update_reference_modified(self._message(direction=direction, reaction="👍"))
+				self.assertEqual(self._modified(), "2026-01-01 00:00:00")
+
+	def test_removed_reaction_leaves_the_lead(self):
+		update_reference_modified(self._message(reaction=""))
+		self.assertEqual(self._modified(), "2026-01-01 00:00:00")
+
 	def test_message_on_another_doctype_is_ignored(self):
 		with patch("frappe.db.set_value") as mock_set:
 			update_reference_modified(self._message(reference_doctype="Contact"))
@@ -208,6 +218,7 @@ class TestAddRoles(UnitTestCase):
 				"frappe.db.exists",
 				side_effect=lambda doctype, filters: doctype == "DocType" or filters["role"] == "Sales User",
 			),
+			patch("crm.api.whatsapp.remove_sales_user_settings_access"),
 			patch("crm.api.whatsapp.add_permission") as mock_add,
 			patch("crm.api.whatsapp.update_permission_property"),
 		):
@@ -217,31 +228,22 @@ class TestAddRoles(UnitTestCase):
 			mock_add.call_args_list,
 			[
 				*(
-					call(doctype, "Sales Manager", 0, "write")
-					for doctype in ("WA Message", "WA Template", "WA Settings", "WA Profile")
+					call(doctype, "Sales Manager", 0, "read")
+					for doctype in (
+						"WA Message",
+						"WA Template",
+						"WA Flow",
+						"WA Settings",
+						"WA Profile",
+						"WA Account",
+					)
 				),
-				call("WA Account", "Sales Manager", 0, "read"),
-				call("WA Flow", "Sales Manager", 0, "read"),
 			],
 		)
 
 	@requires_whatsapp
 	def test_doctypes_the_installed_whatsapp_lacks_are_skipped(self):
 		self.assertEqual(installed(["WA Account", "WA Not In This Release"]), ["WA Account"])
-
-	@requires_whatsapp
-	def test_sales_roles_can_read_but_not_write_accounts_and_flows(self):
-		add_roles()
-
-		for doctype in installed(["WA Account", "WA Flow"]):
-			for role in ("Sales Manager", "Sales User"):
-				perm = frappe.db.get_value(
-					"Custom DocPerm",
-					{"parent": doctype, "role": role, "permlevel": 0},
-					["read", "write", "create", "delete"],
-					as_dict=True,
-				)
-				self.assertEqual(perm, {"read": 1, "write": 0, "create": 0, "delete": 0}, (doctype, role))
 
 
 class TestValidateAccess(UnitTestCase):
@@ -489,6 +491,22 @@ class TestCountConversation(IntegrationTestCase):
 		self._messages(1, linked, "CRM Lead", self.lead)
 
 		self.assertEqual(count_conversation("CRM Lead", self.lead, OLD), 4)
+
+	def test_linked_conversation_counts_what_the_user_can_read(self):
+		linked = self._profile(OLD)
+		self._link(linked, "CRM Lead", self.lead)
+		readable, hidden = (self._lead() for _ in range(2))
+		self._messages(2, linked, "CRM Lead", hidden)
+		self._messages(1, linked, "CRM Lead", readable)
+		self._messages(1, linked, "CRM Lead", f"LEAD-{frappe.generate_hash(length=6)}")
+
+		with patch("frappe.has_permission", side_effect=lambda doctype, ptype, name: name != hidden):
+			self.assertEqual(count_conversation("CRM Lead", self.lead, OLD), 5)
+
+	def _lead(self) -> str:
+		lead = frappe.get_doc({"doctype": "CRM Lead", "name": f"LEAD-{frappe.generate_hash(length=6)}"})
+		lead.db_insert()
+		return lead.name
 
 	def test_linked_conversation_with_another_number_is_not_counted(self):
 		other = self._profile("+91 98765 43299")

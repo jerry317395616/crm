@@ -12,6 +12,7 @@ import LucideInbox from '~icons/lucide/inbox'
 import LucideLayoutDashboard from '~icons/lucide/layout-dashboard'
 import router from '@/router'
 import { BUILT_IN_PAGES, getDoctypeRoute } from '@/utils/doctypeRoutes'
+import { getViewIcon } from '@/utils/inbox'
 import { viewRoute } from '@/utils/landingPage'
 import { getDoctypeViews } from '@/pageFiles/views'
 
@@ -102,6 +103,12 @@ export function doctypeLinkKey(doctype) {
 export function viewIcon(view) {
   const page = navigationItems.find((entry) => entry.route === view?.route_name)
   return view?.icon || page?.icon || VIEW_ICON
+}
+
+/** The name of the sidebar page a view opens, such as Inbox for a CRM Inbox Item view, or null. */
+export function viewPageLabel(view) {
+  const page = navigationItems.find((entry) => entry.route === view?.route_name)
+  return page ? __(page.label) : null
 }
 
 /** The icon a section row draws: its own, else Public and Pinned Views' by key, else a folder. */
@@ -222,11 +229,17 @@ function goToOf(item, page) {
  * `fills` fills the other View Sections by key, such as Chats: each gives `views`, and can give
  * an `action` for the title and `collapsible: false`. A View Section nothing fills is left out.
  */
-export function getSidebarSections(items, views, { fills = {} } = {}) {
+export function getSidebarSections(
+  items,
+  views,
+  { fills = {}, getViewCount = () => '' } = {},
+) {
   const { main, sections } = getSidebarLayout(items, { getView: views.getView })
   const filledFrom = {
     public_views: () => ({ views: savedViewLinks(views.getPublicViews()) }),
-    pinned_views: () => ({ views: savedViewLinks(views.getPinnedViews()) }),
+    pinned_views: () => ({
+      views: savedViewLinks(views.getPinnedViews(), getViewCount),
+    }),
     ...fills,
   }
   return [
@@ -254,14 +267,16 @@ export function getSidebarSections(items, views, { fills = {} } = {}) {
   ].filter((section) => section.views.length || section.action)
 }
 
-function savedViewLinks(views) {
+function savedViewLinks(views, getViewCount = () => '') {
   return views
     .filter((view) => viewRoute(view))
     .map((view) => ({
       label: view.label,
-      icon: savedViewIcon(view.route_name, view.icon),
+      icon: savedViewIcon(view),
       key: String(view.name),
       to: viewRoute(view),
+      // a pinned Inbox view's unread items
+      count: view.route_name === 'Inbox' ? getViewCount(String(view.name)) : '',
       // its right-click menu has the view's own actions
       isSavedView: true,
     }))
@@ -276,8 +291,9 @@ const SAVED_VIEW_ICONS = {
   'Call Logs': PhoneIcon,
 }
 
-function savedViewIcon(routeName, icon) {
-  return icon || SAVED_VIEW_ICONS[routeName] || PinIcon
+function savedViewIcon(view) {
+  if (view.route_name === 'Inbox') return getViewIcon(view)
+  return view.icon || SAVED_VIEW_ICONS[view.route_name] || PinIcon
 }
 
 // The icon of the sidebar item that opens the doctype's list, if any.

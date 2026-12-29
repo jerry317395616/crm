@@ -14,7 +14,7 @@ from crm.api.inbox.unmatched.hooks import on_call as on_unmatched_call
 from crm.api.inbox.writers import MISSED_CALL_STATUSES, Message, add_inbound, clear
 from crm.fcrm.doctype.crm_notification.crm_notification import get_record_title
 from crm.integrations.phone_lookup import find_contact_by_phone_number
-from crm.utils import seconds_to_duration
+from crm.utils import normalize_phone, seconds_to_duration
 
 CRM_REFERENCES = ("CRM Lead", "CRM Deal")
 # get_call_log's fields of the call itself
@@ -87,6 +87,19 @@ class CRMCallLog(Document):
 		"""A phone integration always knows both numbers; a call logged by hand may not."""
 		if self.telephony_medium and self.telephony_medium != "Manual" and not (self.get("from") and self.to):
 			frappe.throw(_("A {0} call log needs a From and a To number.").format(self.telephony_medium))
+		self.validate_linked_records()
+
+	def validate_linked_records(self):
+		"""Those who can read the call also read its notes and tasks, so a user links only notes and tasks they can read."""
+		if self.flags.ignore_permissions:
+			return
+		before = self.get_doc_before_save()
+		for doctype, name in get_linked_records_set(self) - get_linked_records_set(before):
+			if not frappe.has_permission(doctype, "read", name):
+				frappe.throw(
+					_("You cannot link {0} {1}, which you cannot open.").format(_(doctype), name),
+					frappe.PermissionError,
+				)
 
 	def on_update(self):
 		if self.type == "Outgoing" and self.status == "Completed":
@@ -114,8 +127,8 @@ class CRMCallLog(Document):
 				clear(doctype, docname, self.end_time or at)
 
 	def get_inbox_message(self, doctype: str, docname: str, at) -> Message:
-		"""A missed call on the record: the caller is the record's person (its lead, else its contact)."""
-		person = get_reference_contact(doctype, docname) or {}
+		"""A missed call on the record: the caller is its lead, or the deal contact with the number."""
+		person = get_reference_contact(doctype, docname, self.get("from")) or {}
 		sender = (self.get("from"), person.get("full_name") or None)
 		return Message("Call", self.doctype, self.name, get_datetime(at), None, *sender)
 
@@ -186,6 +199,7 @@ def parse_call_log(call):
 		call["_caller"] = {
 			"label": contact.get("full_name", "Unknown"),
 			"image": contact.get("image"),
+			"contact": contact.get("contact"),
 		}
 		call["_receiver"] = {
 			"label": receiver[0],
@@ -206,6 +220,7 @@ def parse_call_log(call):
 		call["_receiver"] = {
 			"label": contact.get("full_name", "Unknown"),
 			"image": contact.get("image"),
+			"contact": contact.get("contact"),
 		}
 
 	return call
@@ -214,7 +229,7 @@ def parse_call_log(call):
 def get_call_contact(call, phone_number):
 	"""The lead or deal the call points to, or the best match for the number when it
 	points to neither. Two records can share a number, so once the call points to a
-	record the number is never used to guess who it was."""
+	record the number only picks among that record's own people."""
 	doctype, name = call.get("reference_doctype"), call.get("reference_docname")
 	if doctype not in ("CRM Lead", "CRM Deal") or not name:
 		return find_contact_by_phone_number(phone_number, readable_only=True)
@@ -222,25 +237,71 @@ def get_call_contact(call, phone_number):
 	if not frappe.has_permission(doctype, "read", name):
 		return {}
 
-	return get_reference_contact(doctype, name) or {}
+	return get_reference_contact(doctype, name, phone_number) or {}
 
 
-def get_reference_contact(doctype, name):
+def get_reference_contact(doctype, name, phone_number=None):
+	"""Who a call on this lead or deal was with, as {full_name, image}, plus `contact` (its ID)
+	for a deal's contact. On a deal with contacts, the contact with the call's number, else no
+	one, so the call shows the number and not another contact's name; with no number (a call
+	logged by hand), the primary contact."""
 	if doctype == "CRM Lead":
 		lead = frappe.db.get_value("CRM Lead", name, ["lead_name", "image"], as_dict=True)
 		return lead and {"full_name": lead.lead_name, "image": lead.image}
 
-	contact = frappe.db.get_value(
-		"CRM Contacts", {"parenttype": "CRM Deal", "parent": name, "is_primary": 1}, "contact"
-	)
-	if contact:
-		return frappe.db.get_value("Contact", contact, ["full_name", "image"], as_dict=True)
+	contacts = get_deal_contact_numbers(name)
+	if contacts:
+		match = get_contact_with_number(contacts, phone_number) if phone_number else contacts[0]
+		return match and {key: match[key] for key in ("contact", "full_name", "image")}
 
 	deal = frappe.db.get_value(
 		"CRM Deal", name, ["lead_name", "organization", "organization_name"], as_dict=True
 	)
 	deal_name = deal and (deal.lead_name or deal.organization or deal.organization_name)
 	return deal_name and {"full_name": deal_name}
+
+
+def get_contact_with_number(contacts: list[dict], phone_number: str) -> dict | None:
+	"""The first of `contacts` with the number; none for a withheld one ("anonymous") that has no digits."""
+	target = normalize_phone(phone_number)
+	return next((contact for contact in contacts if target and target in contact["numbers"]), None)
+
+
+def get_deal_contact_numbers(deal: str) -> list[dict]:
+	"""The deal's contacts, the primary first, each {contact, full_name, image, numbers}: the set
+	of its mobile and listed phones, normalized."""
+	names = frappe.get_all(
+		"CRM Contacts",
+		filters={"parenttype": "CRM Deal", "parent": deal},
+		pluck="contact",
+		order_by="is_primary desc, idx asc",
+	)
+	if not names:
+		return []
+	rows = frappe.get_all(
+		"Contact",
+		filters={"name": ("in", names)},
+		fields=["name", "full_name", "image", "mobile_no", "phone"],
+	)
+	phones = frappe.get_all(
+		"Contact Phone",
+		filters={"parenttype": "Contact", "parent": ("in", names)},
+		fields=["parent", "phone"],
+	)
+	by_name = {
+		row.name: {
+			"contact": row.name,
+			"full_name": row.full_name,
+			"image": row.image,
+			"numbers": {normalize_phone(row.mobile_no), normalize_phone(row.phone)},
+		}
+		for row in rows
+	}
+	for phone in phones:
+		by_name[phone.parent]["numbers"].add(normalize_phone(phone.phone))
+	for contact in by_name.values():
+		contact["numbers"].discard("")
+	return [by_name[name] for name in names if name in by_name]
 
 
 def get_contact_summary(call) -> dict | None:
@@ -330,6 +391,14 @@ def get_linked_records(doc) -> dict:
 		note.content = (strip_html_tags(note.content or "").strip())[:NOTE_TEXT_LENGTH]
 	tasks = get_permitted_docs("CRM Task", task_names, ["name", "title", "status", "priority", "due_date"])
 	return {"notes": notes, "note_count": len(note_names), "tasks": tasks, "task_count": len(task_names)}
+
+
+def get_linked_records_set(call) -> set[tuple[str, str]]:
+	"""The (doctype, name) of each note and task the call links to, or none for no call."""
+	if not call:
+		return set()
+	note_names, task_names = get_linked_names(call.note, call.links)
+	return {("FCRM Note", name) for name in note_names} | {("CRM Task", str(name)) for name in task_names}
 
 
 def get_linked_names(note: str | None, links) -> tuple[list[str], list[str]]:

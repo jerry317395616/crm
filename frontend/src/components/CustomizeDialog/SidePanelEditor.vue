@@ -1,9 +1,12 @@
-<!-- The Side panel part as the panel draws it: field sections of one column, each row a label and the record's value. A section is selected, renamed and moved as in Details: a ring around the whole section, its title line the drag handle, ⋯ on hover. Rows drag from anywhere on them, across sections; a right-click opens the target's menu. A hidden section (Visible: Never) draws its rows muted. Each section ends with a quiet Add field button (AddFieldPicker). While a panel row is hovered, or the Add field picker is open, a 2px line shows where a field would land. It draws inside a 380px outlined column, the panel's width, as desk v2's editor does, under one quiet line that says the other side panel blocks (People, SLA, Contacts) are set in Arrange page; a hairline parts the sections, as on the page. -->
+<!-- The Side panel part as the panel draws it: field sections of one column, each row a label and the record's value. A section is selected, renamed and moved as in Details: a ring around the whole section, its title line the drag handle, ⋯ on hover. Rows drag from anywhere on them, across sections; a right-click opens the target's menu. A hidden section (Visible: Never) draws its rows muted. Each section ends with a quiet Add field button (AddFieldPicker). While a panel row is hovered, or the Add field picker is open, a 2px line shows where a field would land. It draws inside a 380px outlined column, the panel's width, as desk v2's editor does, under one quiet line that says the other side panel blocks (People, SLA, Contacts) are set in Arrange page; a hairline parts the sections, as on the page. On the Inbox Panel part that line goes: its built-in blocks (SLA, Contacts or Person, Tasks, Other deals) sit among the sections as one-line lanes (BlockHead) that move and hide like a section and take no field. -->
 <template>
   <div
     class="customize-editor mx-auto mb-10 mt-6 flex w-[380px] flex-col rounded-7 border border-outline-gray-2"
   >
-    <p class="flex h-10 items-center gap-2 px-4 text-base text-ink-gray-5">
+    <p
+      v-if="!isInboxPanel"
+      class="flex h-10 items-center gap-2 px-4 text-base text-ink-gray-5"
+    >
       <span class="lucide-lock size-4 shrink-0" aria-hidden="true" />
       <span class="truncate">{{
         __('Other blocks are set in Arrange page')
@@ -24,6 +27,7 @@
       <template #item="{ element: section }">
         <div
           class="border-t border-outline-gray-1 px-4 py-2"
+          :class="isInboxPanel && 'first:border-t-0'"
           v-bind="sectionChip(section)"
         >
           <div
@@ -41,7 +45,14 @@
                 emit('context', event, 'section', section)
             "
           >
+            <BlockHead
+              v-if="section.block"
+              :section="section"
+              :menu="menus.sectionMenu(section)"
+              :isSelected="editor.selectedSection.value === section"
+            />
             <SectionHead
+              v-else
               look="panel"
               :section="section"
               :menu="menus.sectionMenu(section)"
@@ -53,6 +64,7 @@
               @renameCancel="editor.rename.cancel()"
             />
             <Draggable
+              v-if="!section.block"
               :modelValue="section.columns[0].fields.map((name) => ({ name }))"
               itemKey="name"
               group="customize-fields"
@@ -163,6 +175,7 @@
               </template>
             </Draggable>
             <AddFieldPicker
+              v-if="!section.block"
               class="mt-2"
               :editor="editor"
               :picker="picker"
@@ -191,6 +204,7 @@ import { inject } from 'vue'
 import Draggable from 'vuedraggable'
 import AddFieldPicker from './AddFieldPicker.vue'
 import AddSectionButton from './AddSectionButton.vue'
+import BlockHead from './BlockHead.vue'
 import ConditionMark from './ConditionMark.vue'
 import CustomFieldBadge from './CustomFieldBadge.vue'
 import { fieldChip, sectionChip } from './dragChip'
@@ -210,6 +224,8 @@ const props = defineProps({
   picker: { type: Object, required: true },
   /** Whose fields Add field finds. */
   doctypeLabel: { type: String, required: true },
+  /** The Inbox Panel part, whose built-in blocks come in its sections (`block: true`). */
+  isInboxPanel: { type: Boolean, default: false },
 })
 const emit = defineEmits(['context'])
 

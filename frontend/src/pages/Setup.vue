@@ -6,11 +6,24 @@
     @finish="finishSetup"
   >
     <template #brand>
-      <div class="flex items-center gap-2">
+      <!-- grows, so Use Flow sits next to the kit's Skip setup -->
+      <div class="flex flex-1 items-center gap-2">
         <CRMLogo class="size-6 shrink-0" aria-hidden="true" />
         <span class="text-base font-medium text-ink-gray-9">{{
           __('Frappe CRM')
         }}</span>
+        <Button
+          v-if="canUseFlow"
+          variant="ghost"
+          class="ms-auto"
+          :label="__('Use Flow instead')"
+          :loading="reopening"
+          @click="useFlow"
+        >
+          <template #prefix>
+            <FlowIcon class="size-4" />
+          </template>
+        </Button>
       </div>
     </template>
     <template #step="{ step, done, skip, handleBack }">
@@ -53,20 +66,48 @@
 
 <script setup>
 import CRMLogo from '@/components/Icons/CRMLogo.vue'
+import FlowIcon from '@/components/Icons/FlowIcon.vue'
 import SetupPreview from '@/components/Setup/SetupPreview.vue'
 import SetupPassword from '@/components/Setup/SetupPassword.vue'
 import SetupEmail from '@/components/Setup/SetupEmail.vue'
 import SetupLeads from '@/components/Setup/SetupLeads.vue'
 import SetupInvite from '@/components/Setup/SetupInvite.vue'
-import { preloadLayout } from '@/components/Layouts/layouts'
-import { call, usePageMeta } from 'frappe-ui'
+import {
+  openHome as openHomeAfter,
+  preloadHome,
+  returnToConnector,
+} from '@/components/Setup/handOver'
+import { reopenWelcome } from '@/components/FlowSetup/flowSetup'
+import { Button, call, toast, usePageMeta } from 'frappe-ui'
 import { SetupFlow, TelemetryConsent } from '@framework/ui/components/SetupFlow'
 import { markRaw, provide, reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 
+const emit = defineEmits(['flow'])
 const router = useRouter()
 
-const stepName = ref()
+// a System Manager who may use the Flow-led setup can go back to its welcome
+const canUseFlow = Boolean(window.flow_setup_eligible)
+const reopening = ref(false)
+
+async function useFlow() {
+  if (reopening.value) return
+  reopening.value = true
+  try {
+    await reopenWelcome()
+    emit('flow')
+  } catch (error) {
+    toast.error(error?.messages?.[0] || __('Could not open Flow. Try again.'))
+  } finally {
+    reopening.value = false
+  }
+}
+
+// the Flow-led setup hands over at the next step it did not cover (?step=);
+// a password to set comes first
+const stepName = ref(
+  window.needs_password_setup ? undefined : useRoute().query.step,
+)
 
 const steps = [
   window.needs_password_setup && {
@@ -125,24 +166,14 @@ let shellReady = Promise.resolve()
 
 async function finishSetup() {
   await markSetupDone()
-  // Signed in from ChatGPT or Claude: go back there instead of Home
-  if (window.connector_return_pending) {
-    return window.location.replace(
-      '/api/method/crm.api.connector.continue_to_connector',
-    )
-  }
+  if (returnToConnector()) return
   if (!window.matchMedia?.('(min-width: 1024px)').matches) return openHome()
-  // Home and the app shell load while the preview grows, so the switch shows no blank frame.
-  shellReady = Promise.all([
-    preloadLayout(window.innerWidth),
-    import('@/pages/Home.vue'),
-  ]).catch(() => {})
+  shellReady = preloadHome()
   handingOver.value = true
 }
 
-async function openHome() {
-  await shellReady
-  router.replace({ name: 'Home' })
+function openHome() {
+  return openHomeAfter(router, shellReady)
 }
 
 async function markSetupDone() {

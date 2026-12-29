@@ -15,7 +15,10 @@ import re
 
 import frappe
 from frappe import _
+from frappe.utils import escape_html, get_url
 from frappe.utils.telemetry import capture
+
+from crm.fcrm.doctype.crm_lead.crm_lead import get_default_lead_status
 
 ALLOWED_DOCTYPES = ("CRM Lead", "CRM Deal")
 FORM_SOURCE = "Web Form"
@@ -156,11 +159,11 @@ def _mappable_fields(document_type: str) -> list[dict]:
 def _default_status(document_type: str) -> str | None:
 	"""The status a new Lead/Deal defaults to — mirrors the doctype controllers so
 	the hidden 'Status' field is pre-filled with the value the CRM would use."""
-	status_dt = "CRM Lead Status" if document_type == "CRM Lead" else "CRM Deal Status"
-	preferred = "New" if document_type == "CRM Lead" else "Qualification"
-	if frappe.db.exists(status_dt, preferred):
-		return preferred
-	rows = frappe.get_all(status_dt, {"type": "Open"}, pluck="name")
+	if document_type == "CRM Lead":
+		return get_default_lead_status()
+	if name := frappe.db.exists("CRM Deal Status", {"name": "Qualification", "type": "Open"}):
+		return name
+	rows = frappe.get_all("CRM Deal Status", {"type": "Open"}, pluck="name", order_by="position asc")
 	return rows[0] if rows else None
 
 
@@ -531,7 +534,19 @@ def save_crm_form(name: str | None, form: dict) -> dict:
 	doc.crm_hidden_defaults = json.dumps(hidden) if hidden else ""
 
 	doc.save(ignore_permissions=True)
-	return {"name": doc.name, "route": doc.route}
+	public_url = get_url(f"/crm-form/{doc.route}")
+	return {
+		"name": doc.name,
+		"route": doc.route,
+		"public_url": public_url,
+		"embed_code": get_embed_code(public_url, doc.title),
+	}
+
+
+def get_embed_code(public_url: str, title: str | None) -> str:
+	"""The iframe snippet the form builder shows; the form allows it only on `allowed_embedding_domains`."""
+	title = escape_html(title or _("Web form"))
+	return f'<iframe src="{escape_html(public_url)}?embed=1" width="100%" height="640" style="border:0" title="{title}"></iframe>'
 
 
 def _check_host_conditions(doc, fields: list[dict]):

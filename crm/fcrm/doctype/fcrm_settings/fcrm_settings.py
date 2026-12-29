@@ -7,6 +7,7 @@ from frappe.custom.doctype.property_setter.property_setter import delete_propert
 from frappe.model.document import Document
 
 from crm.demo.data import DEMO_DISCARDED_KEY, create_demo_data
+from crm.form_layout.app_layout import PANEL_PARTS
 from crm.form_layout.site_layout import delete_shipped_site_layouts, get_layout, set_site_layout
 from crm.install import after_install
 
@@ -43,6 +44,12 @@ class FCRMSettings(Document):
 		service_provider: DF.Literal[
 			"frankfurter.app", "fawazahmed-exchange-api", "exchangerate.host", "exchangerate-api"
 		]
+		setup_completed: DF.Check
+		setup_draft: DF.JSON | None
+		setup_flow_session: DF.Data | None
+		setup_mode: DF.Literal["", "flow", "guided"]
+		setup_started_on: DF.Datetime | None
+		setup_steps: DF.JSON | None
 		sla_min_call_seconds: DF.Int
 		update_timestamp_on_new_communication: DF.Check
 	# end: auto-generated types
@@ -70,6 +77,12 @@ class FCRMSettings(Document):
 		self.validate_submenus()
 		self.setup_forecasting()
 		self.make_currency_read_only()
+		self.clear_setup_draft()
+
+	def clear_setup_draft(self):
+		"""A finished setup keeps no draft, also when guided Setup finishes it by saving this document."""
+		if self.setup_completed and self.has_value_changed("setup_completed"):
+			self.setup_draft = None
 
 	def do_not_allow_to_delete_if_standard(self):
 		if not self.has_value_changed("dropdown_items"):
@@ -107,6 +120,7 @@ class FCRMSettings(Document):
 		if self.has_value_changed("enable_forecasting"):
 			if not self.enable_forecasting:
 				self.remove_forecasting_section("Side Panel")
+				self.remove_forecasting_section("Inbox Panel")
 				self.remove_forecasting_section("Quick Entry")
 				delete_property_setter(
 					"CRM Deal",
@@ -120,6 +134,7 @@ class FCRMSettings(Document):
 				)
 			else:
 				self.add_forecasting_section("Side Panel")
+				self.add_forecasting_section("Inbox Panel")
 				self.add_forecasting_section("Quick Entry")
 				make_property_setter(
 					"CRM Deal",
@@ -174,18 +189,19 @@ class FCRMSettings(Document):
 		if not fields:
 			return
 
-		if layout_type == "Side Panel":
+		if layout_type in PANEL_PARTS:
 			new_section = {
 				"name": "forecasted_sales_section",
 				"label": "Forecasted Sales",
 				"opened": True,
 				"columns": [{"name": "forecasted_sales_column", "fields": fields}],
 			}
-			# Insert after contacts_section if it's the first section, else insert at the beginning
-			if sections and sections[0].get("name") == "contacts_section":
-				sections.insert(1, new_section)
-			else:
-				sections.insert(0, new_section)
+			# below the top entries with no columns: contacts_section, or the Inbox Panel's top blocks
+			top = next(
+				(index for index, section in enumerate(sections) if section.get("columns") is not None),
+				len(sections),
+			)
+			sections.insert(top, new_section)
 		else:
 			# one column per field so they render in a single row
 			new_section = {

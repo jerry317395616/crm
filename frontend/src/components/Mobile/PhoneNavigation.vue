@@ -2,6 +2,7 @@
 <template>
   <MobileNav
     v-if="!isPhoneBarHidden"
+    ref="bar"
     :aria-label="__('Navigation')"
     class="z-10 pb-[env(safe-area-inset-bottom,0px)]"
   >
@@ -51,7 +52,11 @@
 <script setup>
 import NotificationsIcon from '@/components/Icons/NotificationsIcon.vue'
 import { openCommandPalette } from '@/composables/useCommandPalette'
-import { isPhoneBarHidden, useHidePhoneBar } from '@/composables/phoneShell'
+import {
+  isPhoneBarHidden,
+  useHidePhoneBar,
+  useToastsAbovePhoneBar,
+} from '@/composables/phoneShell'
 import { showSettings } from '@/composables/settings'
 import { useEventNotificationAlert } from '@/data/notifications'
 import { globalStore } from '@/stores/global'
@@ -60,7 +65,13 @@ import PhoneMenuSheet from './PhoneMenuSheet.vue'
 import PhoneNotificationsSheet from './PhoneNotificationsSheet.vue'
 import PhoneYouSheet from './PhoneYouSheet.vue'
 import { MobileNav, MobileNavItem } from 'frappe-ui'
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { useCallPillBand } from '@/composables/callPill'
+import { onBeforeUnmount, onMounted, ref, useTemplateRef } from 'vue'
+
+// a minimized call's bar and the toasts sit above this bar
+const bar = useTemplateRef('bar')
+useCallPillBand(bar, () => !isPhoneBarHidden.value)
+useToastsAbovePhoneBar(bar)
 
 const menuOpen = ref(false)
 const notificationsOpen = ref(false)

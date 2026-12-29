@@ -71,13 +71,14 @@ def miss_call(receiver=None, number=NUMBER, status="No Answer"):
 	).insert(ignore_permissions=True)
 
 
-def receive_whatsapp(**recipient):
+def receive_whatsapp(reaction=None, **recipient):
 	message = frappe.get_doc(
 		{
 			"doctype": "WA Message",
 			"direction": "Incoming",
 			"status": "Sent",
 			"message": "Hi, is this still available?",
+			"reaction": reaction,
 			**(recipient or make_whatsapp_recipient()),
 		}
 	)
@@ -163,6 +164,14 @@ class TestUnmatchedRows(UnmatchedTestCase):
 		manager_row = rows(user=MANAGER, sender=NUMBER)
 		self.assertEqual(len(manager_row), 1)
 		self.assertEqual(manager_row[0].last_channel, "WhatsApp")
+
+	@requires_whatsapp
+	def test_a_removed_reaction_is_not_a_message(self):
+		# removing a reaction stores an empty one; only a message stores none
+		receive_whatsapp(reaction="")
+		self.assertEqual(rows(sender=NUMBER), [])
+		backfill()
+		self.assertEqual(rows(sender=NUMBER), [])
 
 	def test_a_call_linked_later_leaves_unmatched(self):
 		call = miss_call(receiver=AGENT)
@@ -309,6 +318,21 @@ class TestUnmatchedApi(UnmatchedTestCase):
 		self.assertEqual(found[0]["type"], "email")
 		self.assertEqual(set(found[0]), {"type", "key", "timestamp", "author", "data"})
 		self.assertEqual(get_sender_messages(self.row(), "Call"), [])
+
+	def test_sender_email_attachments_carry_name_and_size(self):
+		email = receive_email(self.account)
+		frappe.get_doc(
+			doctype="File",
+			file_name="quote.txt",
+			content=b"hello",
+			attached_to_doctype="Communication",
+			attached_to_name=email.name,
+		).insert(ignore_permissions=True)
+		frappe.set_user(AGENT)
+		attachment = get_sender_messages(self.row(), "Email")[0]["data"]["attachments"][0]
+		self.assertEqual(attachment["file_name"], "quote.txt")
+		# Frappe passes file_size on from frappe/frappe#49821; older Frappe drops it
+		self.assertEqual(attachment.get("file_size", 5), 5)
 
 	def test_an_email_sender_has_no_calls_or_whatsapp(self):
 		receive_email(self.account)

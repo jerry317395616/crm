@@ -19,7 +19,7 @@
         v-model:sections="sections"
         :layout="layout"
         :doctype="doctype"
-        :class="flat ? FLAT : ''"
+        :class="flat ? FLAT_FORM_CLASS : ''"
       />
     </component>
   </div>
@@ -36,7 +36,7 @@ import {
 import { provideFieldKit } from '@/fieldKit/adapter'
 import { childMetasOf } from '@/fieldKit/fieldNode'
 import { registerLanding } from '@/fieldKit/landing'
-import { toFormLayout } from '@/fieldKit/formLayout'
+import { FLAT_FORM_CLASS, toFormLayout } from '@/fieldKit/formLayout'
 import { layoutFieldsOf } from '@/utils/fieldTransforms'
 import { useFormSource } from '@/fieldKit/formSource'
 import { getMeta } from '@/stores/meta'
@@ -63,13 +63,6 @@ const props = defineProps({
 const tab = defineModel('tab', { type: String, default: '' })
 const sections = ref({})
 
-const FLAT = [
-  '!rounded-none !border-0',
-  "[&_[role='tablist']]:sticky [&_[role='tablist']]:top-0 [&_[role='tablist']]:z-10 [&_[role='tablist']]:bg-surface-base [&_[role='tablist']]:min-h-[45px] [&_[role='tablist']]:gap-7.5 [&_[role='tablist']]:px-5 [&_[role='tablist']]:border-b",
-  '[&_.sections]:!my-0 [&_.sections]:mx-auto [&_.sections]:w-full [&_.sections]:max-w-3xl [&_.sections]:px-5 [&_.sections]:py-6',
-  '[&_.section-header]:!px-0 [&_.section-body]:!px-0 [&_.section-description]:!px-0',
-].join(' ')
-
 const source = useFormSource(props)
 const { document } = source
 const { doctypesMeta } = getMeta(props.doctype)
@@ -81,6 +74,7 @@ const { formDoc } = provideFieldKit({
   onRowRemove: source.onRowRemove,
   tableOf: (fieldname) =>
     doctypesMeta[props.doctype]?.fields?.find((f) => f.fieldname === fieldname),
+  fieldsOf: () => doctypesMeta[props.doctype]?.fields,
 })
 // a Link opens its record only from a saved record's form: leaving a dialog would drop its edits
 if (!source.record) provide(RecordLinkKey, null)

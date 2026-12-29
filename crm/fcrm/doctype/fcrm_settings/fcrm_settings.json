@@ -39,7 +39,12 @@
   "insights_dashboards",
   "dropdown_items_tab",
   "dropdown_items",
-  "setup_completed"
+  "setup_completed",
+  "setup_started_on",
+  "setup_mode",
+  "setup_steps",
+  "setup_flow_session",
+  "setup_draft"
  ],
  "fields": [
   {
@@ -256,12 +261,46 @@
    "fieldtype": "Check",
    "hidden": 1,
    "label": "Setup Completed"
+  },
+  {
+   "description": "Set when CRM is installed on a new site. Only these sites may offer the Flow-led setup",
+   "fieldname": "setup_started_on",
+   "fieldtype": "Datetime",
+   "hidden": 1,
+   "label": "Setup Started On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "setup_mode",
+   "fieldtype": "Select",
+   "hidden": 1,
+   "label": "Setup Mode",
+   "options": "\nflow\nguided"
+  },
+  {
+   "fieldname": "setup_steps",
+   "fieldtype": "JSON",
+   "hidden": 1,
+   "label": "Setup Steps"
+  },
+  {
+   "fieldname": "setup_flow_session",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Setup Flow Session"
+  },
+  {
+   "fieldname": "setup_draft",
+   "fieldtype": "JSON",
+   "hidden": 1,
+   "label": "Setup Draft",
+   "permlevel": 1
   }
  ],
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-07 01:30:00.000000",
+ "modified": "2026-12-21 13:30:00.000000",
  "modified_by": "Administrator",
  "module": "FCRM",
  "name": "FCRM Settings",
@@ -293,6 +332,12 @@
    "read": 1,
    "role": "Sales User",
    "share": 1
+  },
+  {
+   "permlevel": 1,
+   "read": 1,
+   "role": "System Manager",
+   "write": 1
   }
  ],
  "row_format": "Dynamic",

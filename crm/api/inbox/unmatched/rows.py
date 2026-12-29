@@ -17,7 +17,7 @@ def add(message: SenderMessage | None):
 	if not message:
 		return
 	changed = {user: [name] for user in message.users if (name := add_row(user, message))}
-	notify(changed)
+	notify(changed, watchers=False)
 
 
 def add_row(user: str, message: SenderMessage) -> str | None:
@@ -85,13 +85,13 @@ def rebuild(sender: str):
 		if message := latest.get(row.user):
 			values = {**message.message.as_fields(), **get_sender_fields(message)}
 			frappe.db.set_value(ITEM, row.name, values, update_modified=False)
-	notify({row.user: [row.name] for row in old})
+	notify({row.user: [row.name] for row in old}, watchers=False)
 
 
 def discard(names: list[str]):
 	"""Hide the user's own rows; a new message from the sender brings one back."""
 	frappe.db.set_value(ITEM, {"name": ("in", names)}, {"is_discarded": 1, "is_read": 1})
-	notify({frappe.session.user: names})
+	notify({frappe.session.user: names}, watchers=False)
 
 
 def delete_expired():
@@ -112,7 +112,7 @@ def get_row_name(user: str, sender: str) -> str:
 
 def get_rows(user: str, start: int, page_length: int) -> list[dict]:
 	"""The user's Unmatched rows, newest message first; name breaks ties, so pages never skip a row."""
-	return frappe.get_all(
+	rows = frappe.get_all(
 		ITEM,
 		filters=get_unmatched_filters(user),
 		fields=ROW_FIELDS,
@@ -120,6 +120,7 @@ def get_rows(user: str, start: int, page_length: int) -> list[dict]:
 		start=max(start, 0),
 		page_length=page_length,
 	)
+	return [with_no_thread(row) for row in rows]
 
 
 def get_row(user: str, name: str) -> dict | None:
@@ -127,4 +128,10 @@ def get_row(user: str, name: str) -> dict | None:
 	rows = frappe.get_all(
 		ITEM, filters={**get_unmatched_filters(user), "name": name}, fields=ROW_FIELDS, limit=1
 	)
-	return rows[0] if rows else None
+	return with_no_thread(rows[0]) if rows else None
+
+
+def with_no_thread(row: dict) -> dict:
+	"""An Unmatched row shows no thread count: its messages are on no record."""
+	row.email_count = 0
+	return row

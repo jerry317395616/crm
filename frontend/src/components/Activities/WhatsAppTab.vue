@@ -1,4 +1,4 @@
-<!-- A record's WhatsApp tab: the thread with its contact, the message input and the template picker. On a computer the page gives it its side margins. -->
+<!-- A record's WhatsApp tab: the thread with its contact, the message input and the template picker. A bubble's menu (react, reply, copy) opens on right-click, and on a phone as a sheet after a long press. On a computer the page gives it its side margins. -->
 <template>
   <div class="flex h-full min-h-0 flex-1 flex-col">
     <div ref="threadEl" class="flex min-h-0 flex-1 flex-col overflow-y-auto">
@@ -9,12 +9,20 @@
         :messages="messages.messages"
         :loading="messages.loading"
         :sender-name="senderName"
+        v-bind="writerProps"
         row-class="activity"
         :you-label="__('You')"
         :reacted-by-label="__('Reacted by')"
         :reply-label="__('Reply')"
         :replying-to-label="__('Replying to')"
         :react-label="__('React')"
+        :copy-label="__('Copy')"
+        :copied-label="__('Copied')"
+        :copy-failed-label="
+          __('Could not copy. Select the text and copy it instead.')
+        "
+        :message-actions-label="__('Message actions')"
+        :phone="isPhone"
         :failed-message-label="__('Failed to send message')"
         :today-label="__('Today')"
         :yesterday-label="__('Yesterday')"
@@ -26,21 +34,43 @@
         :flow-no-label="__('No')"
         :flow-one-file-label="__('1 file')"
         :flow-files-label="__('{0} files', ['{0}'])"
-        @reply="messages.setReplyTo"
+        @reply="replyTo"
         @react="({ messageName, emoji }) => messages.react(messageName, emoji)"
       >
+        <!-- a writer the record knows opens their card on a computer; an unknown number has none -->
+        <template #sender="{ message, label }">
+          <PersonHoverCard
+            v-if="!isPhone && getWriterPerson(message, people)"
+            :person="{ label, phone: message.sender_phone }"
+          >
+            {{ label }}
+          </PersonHoverCard>
+          <template v-else>{{ label }}</template>
+        </template>
         <!--
           Incoming only. WhatsApp sends from one shared business number and the message
           carries no owner, so an outgoing avatar could only be a guess at which agent
           sent it.
         -->
-        <template #avatar="{ message }">
+        <template v-if="!isTinted" #avatar="{ message }">
           <Avatar
             v-if="message.direction === 'Incoming'"
             size="lg"
             :label="senderName"
             :image="doc?.image"
           />
+        </template>
+        <!-- the writer's avatar opens each run; the run's later bubbles keep its lane -->
+        <template v-else-if="namesWriters" #avatar="{ message, startsRun }">
+          <template v-if="message.direction === 'Incoming'">
+            <Avatar
+              v-if="startsRun"
+              size="md"
+              :label="getWriterAvatar(message, people).label"
+              :image="getWriterAvatar(message, people).image"
+            />
+            <div v-else class="size-6" />
+          </template>
         </template>
       </MessageList>
       <div
@@ -150,7 +180,7 @@
       </EmptyState>
     </div>
     <div
-      v-if="!hasMobileNumber && messages.messages.length"
+      v-if="isRecipientKnown && !recipient && messages.messages.length"
       class="mx-3 mb-2.5 flex items-center gap-2 rounded-6 bg-surface-gray-2 px-3 py-2 text-sm text-ink-gray-7 sm:mx-0"
     >
       <span
@@ -189,34 +219,46 @@
         @click="moveHere"
       />
     </div>
-    <MessageInput
+    <template
       v-else-if="
         chatChecked && messages.messages.length && !messages.needsAccount
       "
-      ref="messageInput"
-      v-bind="messages"
-      class="mx-3 mb-2.5 sm:mx-0"
-      :sender-name="senderName"
-      :placeholder="__('Type your message here...')"
-      :you-label="__('You')"
-      :upload-document-label="__('Upload Document')"
-      :upload-image-label="__('Upload Image')"
-      :upload-video-label="__('Upload Video')"
-      :caption-placeholder="__('Add a caption...')"
-      :send-label="__('Send')"
-      :replying-to-label="__('Replying to')"
-      :dismiss-reply-label="__('Dismiss reply')"
-      @send="onSent"
     >
-      <template #leading-actions>
-        <Button
-          variant="ghost"
-          :tooltip="__('Send Template')"
-          :icon="EmailTemplateIcon"
-          @click="showTemplates = true"
-        />
-      </template>
-    </MessageInput>
+      <WhatsAppToLine
+        v-if="chatRows.length > 1"
+        class="mb-1"
+        :rows="chatRows"
+        :recipient="recipient"
+        :people="people"
+        :doctype="doctype"
+        @pick="pickChat"
+      />
+      <MessageInput
+        ref="messageInput"
+        v-bind="{ ...messages, ...chatWindowProps }"
+        class="mx-3 mb-2.5 sm:mx-0"
+        :sender-name="replyWriterName"
+        :placeholder="__('Message {0}…', [recipientName])"
+        :you-label="__('You')"
+        :upload-document-label="__('Upload Document')"
+        :upload-image-label="__('Upload Image')"
+        :upload-video-label="__('Upload Video')"
+        :caption-placeholder="__('Add a caption...')"
+        :send-label="__('Send')"
+        :replying-to-label="__('Replying to')"
+        :dismiss-reply-label="__('Dismiss reply')"
+        @send="onSent"
+      >
+        <template #leading-actions>
+          <Button
+            variant="ghost"
+            :tooltip="__('Send Template')"
+            :icon="EmailTemplateIcon"
+            @click="showTemplates = true"
+          />
+        </template>
+      </MessageInput>
+    </template>
     <AccountChooser
       v-else-if="messages.messages.length"
       class="mx-3 mb-2.5 border-t border-outline-gray-1 sm:mx-0"
@@ -229,7 +271,7 @@
       :doctype="doctype"
       :docname="docname"
       :doc="doc"
-      :to="doc?.mobile_no"
+      :to="recipient"
       :account="messages.account"
       @sent="onTemplateSent"
     />
@@ -253,11 +295,24 @@
 import Link from '@/components/Controls/Link.vue'
 import EmailTemplateIcon from '@/components/Icons/EmailTemplateIcon.vue'
 import WhatsAppIcon from '@/components/Icons/WhatsAppIcon.vue'
+import PersonHoverCard from '@/components/Inbox/PersonHoverCard.vue'
+import WhatsAppToLine from '@/components/Activities/WhatsAppToLine.vue'
 import EmptyState from '@/components/ListViews/EmptyState.vue'
 import AddMobileNumberModal from '@/components/Modals/AddMobileNumberModal.vue'
 import WhatsAppTemplateSelectorModal from '@/components/Modals/WhatsAppTemplateSelectorModal.vue'
 import { useDealContacts } from '@/composables/dealContacts'
 import { useChatElsewhere } from '@/composables/whatsappChatElsewhere'
+import { provideRecordPeople, useRecordPeople } from '@/composables/inboxPeople'
+import { isPhone } from '@/composables/phone'
+import {
+  findChatRow,
+  getChatName,
+  getRecipientName,
+  getWriterAvatar,
+  getWriterName,
+  getWriterPerson,
+  useRecordMessages,
+} from '@/composables/recordMessages'
 import { focusWhatsAppMessage, whatsappEnabled } from '@/composables/whatsapp'
 import { useDocument } from '@/data/document'
 import { dealContactGroups } from '@/utils/fieldTransforms'
@@ -277,9 +332,16 @@ const props = defineProps({
   doc: { type: Object, default: null },
   /** The tab it fills, as a page gives a script tab's component. */
   tab: { type: Object, default: null },
-  /** The record's `useMessages` controller, when the page already loads it (the Inbox counts the messages for its tab). */
-  messages: { type: Object, default: null },
+  /** The record's `useRecordMessages`, when the page already loads it (the Inbox counts the messages for its tab). */
+  recordMessages: { type: Object, default: null },
 })
+
+// The tinted look (green, bubbles from one side 2px apart) has no room for avatars. It is
+// the default from the whatsapp release that has `variant`; `@whatsapp/ui` is built from
+// the sibling whatsapp checkout or WHATSAPP_TAG, and an older one keeps the avatars.
+const isTinted = 'variant' in (MessageList.props || {})
+// names each writer from the whatsapp release that has `getSenderName`; an older one ignores the slot
+const namesWriters = 'getSenderName' in (MessageList.props || {})
 
 const { capture } = useTelemetry()
 const threadEl = ref(null)
@@ -306,14 +368,6 @@ function onMobileNumberAdded() {
   if (dealContacts) dealContacts.reload()
 }
 
-const references = computed(() => {
-  const list = [[props.doctype, props.docname]]
-  // a Deal also shows the messages logged against the Lead it was converted from
-  if (props.doctype === 'CRM Deal' && props.doc?.lead)
-    list.push(['CRM Lead', props.doc.lead])
-  return list
-})
-
 const senderName = computed(
   () =>
     [props.doc?.first_name, props.doc?.last_name].filter(Boolean).join(' ') ||
@@ -322,13 +376,64 @@ const senderName = computed(
     __('Contact'),
 )
 
-const messages =
-  props.messages ||
-  useMessages({
-    references,
-    to: () => props.doc?.mobile_no,
-    enabled: whatsappEnabled,
-  })
+// the Inbox pane gives its people; on the record page the tab gives its own
+const people =
+  useRecordPeople() ||
+  provideRecordPeople(
+    { doctype: props.doctype, name: props.docname },
+    computed(() => props.doc || {}),
+  )
+// a deal's contacts name its writers; the tab loads them anyway
+people.load()
+const writerProps = namesWriters
+  ? { getSenderName: (message) => getWriterName(message, people) }
+  : {}
+
+const {
+  messages,
+  recipient,
+  isRecipientKnown,
+  chatRows,
+  chatWindow,
+  pickChat,
+  replyTo,
+} =
+  props.recordMessages ||
+  useRecordMessages(useMessages, props.doctype, props.docname, () => props.doc)
+// with the To line, the chosen chat's name; the record's mobile number goes by the record's
+const recipientName = computed(() => {
+  const row = findChatRow(chatRows.value, recipient.value)
+  if (row && !row.isMobile) return getChatName(row, people)
+  return getRecipientName(
+    messages.messages,
+    recipient.value,
+    people,
+    senderName.value,
+  )
+})
+// with the To line, the composer follows the chosen person's own 24-hour window
+const chatWindowProps = computed(() => {
+  const own = chatWindow.value
+  if (!own) return {}
+  return {
+    serviceWindow: own,
+    disabled: messages.disabled || own.status !== 'open',
+    windowClosedLabel: __(
+      'The 24-hour window with {0} has closed. Send a template to reopen it.',
+      [recipientName.value],
+    ),
+    windowUnopenedLabel: __(
+      'Send a template to start the conversation with {0}.',
+      [recipientName.value],
+    ),
+  }
+})
+// the reply preview names whoever wrote the message being answered
+const replyWriterName = computed(
+  () =>
+    (messages.replyTo && getWriterName(messages.replyTo, people)) ||
+    senderName.value,
+)
 
 // the server looks up the chat of the saved number, not the one being edited
 const savedNumber = computed(() =>
@@ -353,7 +458,7 @@ const {
 })
 const accountChooserProps = computed(() => ({
   accounts: messages.accounts,
-  recipientName: senderName.value,
+  recipientName: recipientName.value,
   titleLabel: __('Message {0} on WhatsApp', ['{0}']),
   descriptionLabel: __(
     'Choose the number to send from. Replies come back to the same number.',

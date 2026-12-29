@@ -17,6 +17,9 @@ const RECORD_ROUTES = {
 
 export const canAskFlow = ref(false)
 
+// First-run setup's chat: it fills setup pieces, so it never reopens from Home's history
+export const SETUP_AGENT = 'crm/setup'
+
 // The newest chats, for the sidebar. The card and the Chat page keep them current.
 export const recentChats = ref([])
 
@@ -28,6 +31,8 @@ const EMPTY_CHAT = {
   status: 'idle', // idle | loading | working | answered | needs_you | error
   label: '',
   error: '',
+  // why the turn failed: request (a call threw) or run_error's kind
+  errorKind: '',
   seconds: 0,
   startedAt: 0,
   replies: [],
@@ -81,9 +86,13 @@ export function messageWithContext(question, context) {
   return `Context: I am looking at ${context.doctype} ${context.name}${title}, doctype "${context.doctype}".\n\n${question}`
 }
 
-/** The user's Flow chats, newest first, as Flow's own history lists them. */
-export function listChats(query = '') {
-  return call('frappe.flow.api.list_sessions', { query, limit: 20 })
+/** The user's Flow chats, newest first, as Flow's own history lists them, without setup's. */
+export async function listChats(query = '') {
+  const chats = await call('frappe.flow.api.list_sessions', {
+    query,
+    limit: 20,
+  })
+  return chats.filter((chat) => chat.agent !== SETUP_AGENT)
 }
 
 export async function loadRecentChats() {
@@ -100,9 +109,13 @@ export function noteChatTitle(session, title) {
  * One Flow chat: its `state` (the latest turn, and the answered turns before it) and
  * what the user does in it. Home and the command palette share one; a screen with its
  * own chat, such as the Page scripts editor, makes another and disposes it. `onRow`
- * sees each row of Flow's log, for a screen that reads the tool calls.
+ * sees each row of Flow's log, for a screen that reads the tool calls. `startChat`
+ * starts a session with the first message and returns `{ session }`.
  */
-export function createFlowChat({ onRow = null } = {}) {
+export function createFlowChat({
+  onRow = null,
+  startChat = startHomeChat,
+} = {}) {
   const state = reactive({ open: false, ...structuredClone(EMPTY_CHAT) })
   const stream = {
     session: null,
@@ -156,9 +169,8 @@ export function createFlowChat({ onRow = null } = {}) {
           message: sent,
         })
       } else {
-        const result = await call('crm.api.home.ui.ask_flow', { message: sent })
+        const result = await startChat(sent)
         state.session = result.session
-        loadRecentChats()
         await follow(result.session)
       }
       startPolling()
@@ -186,6 +198,22 @@ export function createFlowChat({ onRow = null } = {}) {
     if (!approval) return
     fillApprovalAnswers(approval, 'Approve')
     return sendApproval(approval)
+  }
+
+  /** Closes the waiting batch with no model turn: Flow answers each call "cancelled". */
+  async function cancelApproval() {
+    const approval = state.approval
+    if (!approval) return
+    // closed at once, so a message typed meanwhile starts a run instead of answering the batch
+    Object.assign(state, { status: 'answered', label: '', approval: null })
+    try {
+      await call('frappe.flow.api.cancel_pending', { session: state.session })
+    } catch (error) {
+      // the batch reopens, unless a new turn started meanwhile
+      if (state.status === 'answered' && !state.approval)
+        Object.assign(state, { status: 'needs_you', approval })
+      throw error
+    }
   }
 
   async function sendApproval(approval) {
@@ -255,6 +283,7 @@ export function createFlowChat({ onRow = null } = {}) {
       status: 'working',
       label: __('Working'),
       error: '',
+      errorKind: '',
       seconds: 0,
       replies: [],
       rating: null,
@@ -265,7 +294,12 @@ export function createFlowChat({ onRow = null } = {}) {
   }
 
   function fail(message) {
-    Object.assign(state, { status: 'error', error: message, label: '' })
+    Object.assign(state, {
+      status: 'error',
+      error: message,
+      errorKind: 'request',
+      label: '',
+    })
   }
 
   async function follow(session) {
@@ -357,12 +391,20 @@ export function createFlowChat({ onRow = null } = {}) {
     newChat,
     openChat,
     answerApproval,
+    cancelApproval,
     approveAll,
     rate,
     stop,
     openInFlow,
     dispose,
   }
+}
+
+// Home's chats run on Flow's own assistant, and show in the sidebar.
+async function startHomeChat(message) {
+  const result = await call('crm.api.home.ui.ask_flow', { message })
+  loadRecentChats()
+  return result
 }
 
 /**
